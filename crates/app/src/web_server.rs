@@ -29,10 +29,15 @@ fn same_web_source(a: &Source, b: &Source) -> bool {
             a.token == b.token && a.codec == b.codec && a.audio_codec == b.audio_codec
         })
 }
-struct Session {
+/// The camera profile a browser session is bound to and may steer.
+#[derive(Clone)]
+struct Viewer {
     source: Source,
     camera_id: u64,
     token: String,
+}
+struct Session {
+    viewer: Viewer,
     last_seen: Instant,
     _stream: web_media::Stream,
     _peer: web_media::Peer,
@@ -124,9 +129,9 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
                                 .iter()
                                 .filter(|(_, session)| {
                                     session.last_seen.elapsed() > Duration::from_secs(35)
-                                        || !sources
-                                            .iter()
-                                            .any(|source| same_web_source(source, &session.source))
+                                        || !sources.iter().any(|source| {
+                                            same_web_source(source, &session.viewer.source)
+                                        })
                                         || session._peer.is_closed()
                                         || session._stream.check().is_err()
                                 })
@@ -324,9 +329,11 @@ async fn open_session(State(app): State<Arc<App>>, Json(body): Json<Open>) -> Re
     app.sessions.lock().await.insert(
         id.clone(),
         Session {
-            source: saved_source,
-            camera_id: body.camera_id,
-            token,
+            viewer: Viewer {
+                source: saved_source,
+                camera_id: body.camera_id,
+                token,
+            },
             last_seen: Instant::now(),
             _stream: stream,
             _peer: peer,
@@ -362,28 +369,43 @@ struct Move {
     x: f32,
     y: f32,
 }
-async fn ptz(State(app): State<Arc<App>>, Json(body): Json<Move>) -> Response {
-    let sessions = app.sessions.lock().await;
-    let valid = sessions
-        .get(&body.session_id)
-        .filter(|s| s.camera_id == body.camera_id && s.token == body.profile_token);
-    let Some(session) = valid else {
-        return failure("Session not found");
+/// Checks that `viewer` may steer the requested camera profile and returns the camera's
+/// current source.
+fn ptz_source(
+    viewer: Option<&Viewer>,
+    sources: &[Source],
+    body: &Move,
+) -> Result<Source, &'static str> {
+    let Some(viewer) =
+        viewer.filter(|v| v.camera_id == body.camera_id && v.token == body.profile_token)
+    else {
+        return Err("Session not found");
     };
-    let source = app
-        .sources
-        .read()
-        .unwrap()
-        .iter()
-        .find(|s| s.id == body.camera_id)
-        .cloned();
-    let Some(source) = source else {
-        return failure("Camera not found");
+    let Some(source) = sources.iter().find(|s| s.id == body.camera_id) else {
+        return Err("Camera not found");
     };
-    if !same_web_source(&source, &session.source) {
-        return failure("Camera configuration changed");
+    if !same_web_source(source, &viewer.source) {
+        return Err("Camera configuration changed");
     }
-    let response = match app
+    Ok(source.clone())
+}
+async fn ptz(State(app): State<Arc<App>>, Json(body): Json<Move>) -> Response {
+    // Copy the session's binding and release the sessions lock before talking to the
+    // camera: the command can take a minute against a slow or offline camera, and holding
+    // the lock would stall every other session's heartbeat, open, close and cleanup. If the
+    // session is removed meanwhile, the PTZ lease expiry stops any movement it started.
+    let viewer = app
+        .sessions
+        .lock()
+        .await
+        .get(&body.session_id)
+        .map(|session| session.viewer.clone());
+    let source = ptz_source(viewer.as_ref(), &app.sources.read().unwrap(), &body);
+    let source = match source {
+        Ok(source) => source,
+        Err(e) => return failure(e),
+    };
+    match app
         .ptz
         .command(
             &source,
@@ -396,9 +418,7 @@ async fn ptz(State(app): State<Arc<App>>, Json(body): Json<Move>) -> Response {
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => failure(e),
-    };
-    drop(sessions);
-    response
+    }
 }
 
 #[cfg(test)]
@@ -445,6 +465,66 @@ mod tests {
         changed.password = source.password.clone();
         changed.profiles[0].token = "replacement".into();
         assert!(!same_web_source(&source, &changed));
+    }
+
+    #[test]
+    fn ptz_requires_a_matching_session_and_unchanged_camera() {
+        let source = Source {
+            id: 1,
+            name: "Camera".into(),
+            address: "http://camera".into(),
+            username: "user".into(),
+            password: "password".into(),
+            model: String::new(),
+            serial: String::new(),
+            profiles: vec![onvif::Profile {
+                token: "profile".into(),
+                name: "Profile".into(),
+                width: None,
+                height: None,
+                codec: Some("H264".into()),
+                audio_codec: None,
+            }],
+            selected_profile: None,
+            needs_credentials: false,
+        };
+        let viewer = Viewer {
+            source: source.clone(),
+            camera_id: 1,
+            token: "profile".into(),
+        };
+        let body = |camera_id, token: &str| Move {
+            camera_id,
+            profile_token: token.into(),
+            session_id: "session".into(),
+            x: 1.0,
+            y: 0.0,
+        };
+        let sources = vec![source.clone()];
+        let allowed = ptz_source(Some(&viewer), &sources, &body(1, "profile")).unwrap();
+        assert!(same_web_source(&allowed, &source));
+        assert_eq!(
+            ptz_source(None, &sources, &body(1, "profile")).err(),
+            Some("Session not found")
+        );
+        assert_eq!(
+            ptz_source(Some(&viewer), &sources, &body(2, "profile")).err(),
+            Some("Session not found")
+        );
+        assert_eq!(
+            ptz_source(Some(&viewer), &sources, &body(1, "other")).err(),
+            Some("Session not found")
+        );
+        assert_eq!(
+            ptz_source(Some(&viewer), &[], &body(1, "profile")).err(),
+            Some("Camera not found")
+        );
+        let mut changed = source;
+        changed.address = "http://other-camera".into();
+        assert_eq!(
+            ptz_source(Some(&viewer), &[changed], &body(1, "profile")).err(),
+            Some("Camera configuration changed")
+        );
     }
 
     #[test]
