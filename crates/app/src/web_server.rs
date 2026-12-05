@@ -435,6 +435,7 @@ mod tests {
                 audio_codec: None,
             }],
             selected_profile: None,
+            needs_credentials: false,
         };
         let mut changed = source.clone();
         changed.selected_profile = Some("profile".into());

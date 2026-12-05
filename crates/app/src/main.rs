@@ -161,6 +161,7 @@ fn same_source(a: &Source, b: &Source) -> bool {
         && a.address == b.address
         && a.username == b.username
         && a.password == b.password
+        && a.needs_credentials == b.needs_credentials
         && a.model == b.model
         && a.serial == b.serial
         && a.selected_profile == b.selected_profile
@@ -516,7 +517,16 @@ impl Library {
 
     fn update_tile(self: &Rc<Self>, tile: &Rc<Tile>, source: &Source) {
         tile.widget.set_ratio(source_ratio(source));
-        tile.title.set_text(&source.name);
+        if source.needs_credentials {
+            tile.title
+                .set_text(&format!("{} — Password needed", source.name));
+            tile.title.set_tooltip_text(Some(
+                "The saved password is missing from GNOME Keyring. Open Camera Settings to enter it or remove the camera.",
+            ));
+        } else {
+            tile.title.set_text(&source.name);
+            tile.title.set_tooltip_text(None);
+        }
         while let Some(child) = tile.choices.first_child() {
             tile.choices.remove(&child);
         }
@@ -1017,6 +1027,7 @@ fn add_camera(library: &Rc<Library>) {
                         serial: serial.clone(),
                         selected_profile: Source::default_profile(&profiles),
                         profiles: profiles.clone(),
+                        needs_credentials: false,
                     };
                     let exists = library.sources.borrow().iter().any(|item| item.id == id);
                     let result = if exists {
