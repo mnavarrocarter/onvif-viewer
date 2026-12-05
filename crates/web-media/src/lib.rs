@@ -19,6 +19,10 @@ use gstreamer_sdp as sdp;
 use gstreamer_webrtc as webrtc;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait for the camera's other tracks after the first one starts.
+/// rtspsrc only reports "all tracks added" once every listed track has sent a
+/// packet, and many cameras list an audio track they never send.
+const TRACK_SETTLE: Duration = Duration::from_secs(2);
 const MAX_SDP: usize = 256 * 1024;
 // videorate must not fill long input gaps: when the transcoder valve reopens
 // after idling, it would otherwise duplicate the stale last frame for the
@@ -341,8 +345,20 @@ struct Tracks {
     video: bool,
     audio: bool,
     unsupported_audio: bool,
+    /// rtspsrc reported that every listed track has started.
     ready: bool,
+    first_track: Option<Instant>,
     failed: Option<String>,
+}
+impl Tracks {
+    /// Whether viewers can use the tracks seen so far: every listed track has
+    /// started, or the others had [`TRACK_SETTLE`] to follow the first one.
+    fn settled(&self, now: Instant) -> bool {
+        self.ready
+            || self
+                .first_track
+                .is_some_and(|first| now.duration_since(first) >= TRACK_SETTLE)
+    }
 }
 struct Inner {
     pipeline: gst::Pipeline,
@@ -403,6 +419,7 @@ impl Inner {
             let Some(s) = caps.structure(0) else { return; };
             let media = s.get::<&str>("media").unwrap_or("");
             let codec = s.get::<&str>("encoding-name").unwrap_or("");
+            pending.0.lock().unwrap().first_track.get_or_insert_with(Instant::now);
             let depay = match (media, codec) {
                 ("video", "H264") => "rtph264depay",
                 ("video", "H265") => "rtph265depay",
@@ -525,7 +542,10 @@ impl Stream {
         let deadline = Instant::now() + TIMEOUT;
         let (lock, ready) = &*self.inner.tracks;
         let mut tracks = lock.lock().unwrap();
-        while !tracks.ready && tracks.failed.is_none() && Instant::now() < deadline {
+        while !tracks.settled(Instant::now())
+            && tracks.failed.is_none()
+            && Instant::now() < deadline
+        {
             self.inner.check()?;
             let (next, _) = ready
                 .wait_timeout(tracks, Duration::from_millis(100))
@@ -535,7 +555,7 @@ impl Stream {
         if let Some(message) = tracks.failed.as_ref() {
             return Err(error(message.clone()));
         }
-        if !tracks.ready {
+        if !tracks.settled(Instant::now()) {
             return Err(error(
                 "Timed out waiting for camera tracks. Check camera connectivity and credentials.",
             ));
@@ -1203,6 +1223,48 @@ mod tests {
             assert!(Instant::now() < deadline, "{context}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn tracks_settle_without_every_listed_track() {
+        let now = Instant::now();
+        let waiting = Tracks::default();
+        assert!(!waiting.settled(now + TIMEOUT), "no track has started yet");
+        let started = Tracks {
+            video: true,
+            first_track: Some(now),
+            ..Default::default()
+        };
+        assert!(!started.settled(now));
+        assert!(started.settled(now + TRACK_SETTLE));
+        let all_added = Tracks {
+            ready: true,
+            ..started
+        };
+        assert!(all_added.settled(now));
+    }
+
+    #[test]
+    fn viewer_plays_when_a_listed_track_never_arrives() {
+        let (stream, _) = test_stream();
+        // Video started, but rtspsrc never reports that all tracks were added
+        // because the camera's listed audio track never sends.
+        let started = Instant::now();
+        {
+            let mut tracks = stream.inner.tracks.0.lock().unwrap();
+            tracks.ready = false;
+            tracks.first_track = Some(started);
+        }
+        let receiver = Receiver::new("42e01f");
+        let _peer = receiver.connect(&stream);
+        assert!(
+            started.elapsed() >= TRACK_SETTLE,
+            "the viewer did not give the other tracks time to arrive"
+        );
+        receiver.expect_new_frame(
+            Duration::from_secs(15),
+            "viewer of a camera with a silent audio track decoded no frames",
+        );
     }
 
     #[test]

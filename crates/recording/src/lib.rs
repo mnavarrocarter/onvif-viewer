@@ -19,6 +19,10 @@ use gstreamer as gst;
 
 const RTSP_LATENCY_MS: u32 = 500;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the camera's other tracks after the first one starts.
+/// rtspsrc only reports "all tracks added" once every listed track has sent a
+/// packet, and many cameras list an audio track they never send.
+const TRACK_SETTLE: Duration = Duration::from_secs(2);
 
 /// Parameters for a new local recording. They are only retained by its worker.
 pub struct Request {
@@ -85,7 +89,16 @@ fn run(
     events: &Sender<Event>,
 ) -> Result<(), String> {
     gst::init().map_err(|_| "Could not initialize GStreamer for recording.".to_owned())?;
-    let pipeline = build_pipeline(&request)?;
+    let (pipeline, gate) = build_pipeline(&request, TRACK_SETTLE)?;
+    drive(&pipeline, &gate, commands, events)
+}
+
+fn drive(
+    pipeline: &gst::Pipeline,
+    gate: &TrackGate,
+    commands: Receiver<Command>,
+    events: &Sender<Event>,
+) -> Result<(), String> {
     let bus = pipeline
         .bus()
         .ok_or_else(|| "Could not monitor the recording pipeline.".to_owned())?;
@@ -98,6 +111,8 @@ fn run(
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) | Err(TryRecvError::Disconnected) if stopping_since.is_none() => {
+                // Held tracks would also hold back EOS, so release them first.
+                gate.open();
                 // EOS lets matroskamux write its indexes before the file is closed.
                 if !pipeline.send_event(gst::event::Eos::new()) {
                     let _ = pipeline.set_state(gst::State::Null);
@@ -111,6 +126,7 @@ fn run(
             let _ = pipeline.set_state(gst::State::Null);
             return Err("Timed out while finalizing the recording.".into());
         }
+        gate.open_if_settled(Instant::now());
         if let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
             match message.view() {
                 gst::MessageView::Error(error) => {
@@ -138,7 +154,10 @@ fn run(
     }
 }
 
-fn build_pipeline(request: &Request) -> Result<gst::Pipeline, String> {
+fn build_pipeline(
+    request: &Request,
+    settle: Duration,
+) -> Result<(gst::Pipeline, Arc<TrackGate>), String> {
     // Create branches only for streams the camera actually advertises.
     // Pre-requesting muxer pads for absent streams prevents muxing and preroll.
     let description = format!(
@@ -163,20 +182,10 @@ fn build_pipeline(request: &Request) -> Result<gst::Pipeline, String> {
         .ok_or_else(|| "Could not configure the recording muxer.".to_owned())?;
     let weak_pipeline = pipeline.downgrade();
     let weak_mux = mux.downgrade();
-    // Hold the first packets until all advertised streams have requested muxer
-    // pads; otherwise Matroska may write its header before a later track exists.
-    let pending = Arc::new(Mutex::new((
-        false,
-        Vec::<(gst::Pad, gst::PadProbeId)>::new(),
-    )));
-    let pads_ready = Arc::clone(&pending);
-    source.connect_no_more_pads(move |_| {
-        let mut pending = pads_ready.lock().unwrap();
-        pending.0 = true;
-        for (pad, probe) in pending.1.drain(..) {
-            pad.remove_probe(probe);
-        }
-    });
+    let gate = Arc::new(TrackGate::new(settle));
+    let all_added = Arc::clone(&gate);
+    source.connect_no_more_pads(move |_| all_added.open());
+    let added = Arc::clone(&gate);
     source.connect_pad_added(move |source, pad| {
         let Some(caps) = pad.current_caps() else {
             return;
@@ -195,22 +204,13 @@ fn build_pipeline(request: &Request) -> Result<gst::Pipeline, String> {
             ("audio", "PCMU") => "rtppcmudepay",
             _ => return,
         };
-        let mut pending = pending.lock().unwrap();
-        if !pending.0
-            && let Some(probe) = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
-                gst::PadProbeReturn::Ok
-            })
-        {
-            pending.1.push((pad.clone(), probe));
-        }
         let result = weak_pipeline
             .upgrade()
             .zip(weak_mux.upgrade())
             .ok_or(())
             .and_then(|(pipeline, mux)| {
-                link_recording_stream(&pipeline, &mux, pad, branch).map_err(|_| ())
+                add_recording_stream(&pipeline, &mux, &added, pad, branch).map_err(|_| ())
             });
-        drop(pending);
         if result.is_err() {
             gst::element_error!(
                 source,
@@ -224,7 +224,104 @@ fn build_pipeline(request: &Request) -> Result<gst::Pipeline, String> {
         .by_name("sink")
         .ok_or_else(|| "Could not configure the recording destination.".to_owned())?;
     sink.set_property("location", destination.as_ref());
-    Ok(pipeline)
+    Ok((pipeline, gate))
+}
+
+/// Holds the first packets of each camera track until every track the camera
+/// will send has requested a muxer pad; otherwise Matroska may write its header
+/// before a later track exists. The gate opens when rtspsrc reports all tracks
+/// added, or once the settle period after the first track has passed, so a
+/// listed track that never sends cannot stall the recording.
+struct TrackGate {
+    settle: Duration,
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    open: bool,
+    first_track: Option<Instant>,
+    held: Vec<(gst::Pad, gst::PadProbeId)>,
+}
+
+impl GateState {
+    /// Blocks `pad` until the gate opens. Returns `false`, holding nothing,
+    /// when the gate is already open and the track arrived too late to record.
+    fn hold(&mut self, pad: &gst::Pad) -> bool {
+        if self.open {
+            return false;
+        }
+        self.first_track.get_or_insert_with(Instant::now);
+        if let Some(probe) = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+            gst::PadProbeReturn::Ok
+        }) {
+            self.held.push((pad.clone(), probe));
+        }
+        true
+    }
+}
+
+impl TrackGate {
+    fn new(settle: Duration) -> Self {
+        Self {
+            settle,
+            state: Mutex::default(),
+        }
+    }
+
+    fn open(&self) {
+        Self::release(&mut self.state.lock().unwrap());
+    }
+
+    fn open_if_settled(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .first_track
+            .is_some_and(|first| now.duration_since(first) >= self.settle)
+        {
+            Self::release(&mut state);
+        }
+    }
+
+    fn release(state: &mut GateState) {
+        state.open = true;
+        for (pad, probe) in state.held.drain(..) {
+            pad.remove_probe(probe);
+        }
+    }
+}
+
+/// Records a camera track, or discards it when it started after the muxer
+/// already began writing.
+fn add_recording_stream(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    gate: &TrackGate,
+    pad: &gst::Pad,
+    description: &str,
+) -> Result<(), gst::glib::BoolError> {
+    // Keep the gate locked while linking so it cannot open half-way through.
+    let mut state = gate.state.lock().unwrap();
+    if state.hold(pad) {
+        link_recording_stream(pipeline, mux, pad, description)
+    } else {
+        discard_stream(pipeline, pad)
+    }
+}
+
+fn discard_stream(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<(), gst::glib::BoolError> {
+    let sink = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .property("async", false)
+        .build()?;
+    pipeline.add(&sink)?;
+    sink.sync_state_with_parent()?;
+    let input = sink
+        .static_pad("sink")
+        .ok_or_else(|| gst::glib::bool_error!("Missing discard sink pad"))?;
+    pad.link(&input)
+        .map_err(|_| gst::glib::bool_error!("Could not discard a late recording stream"))?;
+    Ok(())
 }
 
 fn link_recording_stream(
@@ -265,21 +362,170 @@ pub fn validate_destination(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const LIVE_H264_CAMERA: &str = "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! rtph264pay";
+    const H264_BRANCH: &str = "rtph264depay ! h264parse config-interval=-1";
+
+    /// A recording pipeline whose camera source is removed, so tests can add
+    /// their own tracks the way rtspsrc would.
+    fn test_pipeline(path: &Path, settle: Duration) -> (gst::Pipeline, Arc<TrackGate>) {
+        gst::init().unwrap();
+        let (pipeline, gate) = build_pipeline(
+            &Request {
+                uri: "rtsp://127.0.0.1/test".into(),
+                username: String::new(),
+                password: String::new(),
+                destination: path.to_owned(),
+            },
+            settle,
+        )
+        .unwrap();
+        pipeline
+            .remove(&pipeline.by_name("source").unwrap())
+            .unwrap();
+        (pipeline, gate)
+    }
+
+    /// Adds a camera track as rtspsrc's pad-added handler would.
+    fn add_track(pipeline: &gst::Pipeline, gate: &TrackGate, camera: &str, branch: &str) {
+        let source = gst::parse::bin_from_description(camera, true).unwrap();
+        pipeline.add(&source).unwrap();
+        add_recording_stream(
+            pipeline,
+            &pipeline.by_name("mux").unwrap(),
+            gate,
+            &source.static_pad("src").unwrap(),
+            branch,
+        )
+        .unwrap();
+        source.sync_state_with_parent().unwrap();
+    }
+
+    /// Runs the recording worker loop on `pipeline` in the background.
+    fn spawn_worker(
+        pipeline: gst::Pipeline,
+        gate: Arc<TrackGate>,
+    ) -> (Sender<Command>, Receiver<Event>, thread::JoinHandle<()>) {
+        let (commands_tx, commands_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            if let Err(message) = drive(&pipeline, &gate, commands_rx, &events_tx) {
+                let _ = events_tx.send(Event::Failed(message));
+            }
+        });
+        (commands_tx, events_rx, worker)
+    }
+
+    fn played_tracks(path: &Path) -> Vec<String> {
+        let decoder = gst::parse::launch("filesrc name=input ! matroskademux name=demux")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        decoder
+            .by_name("input")
+            .unwrap()
+            .set_property("location", path.to_str().unwrap());
+        let tracks = Arc::new(Mutex::new(Vec::new()));
+        let found = Arc::clone(&tracks);
+        let weak_decoder = decoder.downgrade();
+        decoder
+            .by_name("demux")
+            .unwrap()
+            .connect_pad_added(move |_, pad| {
+                found.lock().unwrap().push(pad.name().to_string());
+                let decoder = weak_decoder.upgrade().unwrap();
+                let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+                decoder.add(&sink).unwrap();
+                sink.sync_state_with_parent().unwrap();
+                pad.link(&sink.static_pad("sink").unwrap()).unwrap();
+            });
+        decoder.set_state(gst::State::Playing).unwrap();
+        let message = decoder
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(10),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("recording playback timed out");
+        decoder.set_state(gst::State::Null).unwrap();
+        assert!(
+            matches!(message.view(), gst::MessageView::Eos(_)),
+            "{message:?}"
+        );
+        tracks.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn records_when_a_listed_track_never_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let settle = Duration::from_millis(500);
+        let (pipeline, gate) = test_pipeline(&path, settle);
+        // Only video arrives, and rtspsrc never reports that all tracks were
+        // added because the camera's listed audio track never sends.
+        add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
+        let added = Instant::now();
+        let (commands, events, worker) = spawn_worker(pipeline.clone(), Arc::clone(&gate));
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Started)
+        );
+        assert!(
+            added.elapsed() >= settle,
+            "the recording started before the other tracks had time to arrive"
+        );
+        // A track that starts after the muxer began writing is discarded
+        // instead of failing the recording.
+        add_track(
+            &pipeline,
+            &gate,
+            "audiotestsrc is-live=true ! audioconvert ! alawenc ! rtppcmapay",
+            "rtppcmadepay",
+        );
+        thread::sleep(Duration::from_millis(500));
+        commands.send(Command::Stop).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Finished)
+        );
+        worker.join().unwrap();
+        assert_eq!(played_tracks(&path), ["video_0"]);
+    }
+
+    #[test]
+    fn stop_finalizes_while_waiting_for_listed_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, Duration::from_secs(3600));
+        add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
+        let (commands, events, worker) = spawn_worker(pipeline, gate);
+        thread::sleep(Duration::from_millis(500));
+        commands.send(Command::Stop).unwrap();
+        let stopped = Instant::now();
+        let mut finished = false;
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+            match event {
+                Event::Started => {}
+                Event::Finished => {
+                    finished = true;
+                    break;
+                }
+                Event::Failed(message) => panic!("{message}"),
+            }
+        }
+        assert!(
+            finished && stopped.elapsed() < STOP_TIMEOUT,
+            "stopping a recording that was still waiting for tracks did not finalize"
+        );
+        worker.join().unwrap();
+    }
+
     #[test]
     fn records_and_finalizes_a_single_audio_stream() {
         gst::init().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mkv");
-        let pipeline = build_pipeline(&Request {
-            uri: "rtsp://127.0.0.1/test".into(),
-            username: String::new(),
-            password: String::new(),
-            destination: path.clone(),
-        })
-        .unwrap();
-        pipeline
-            .remove(&pipeline.by_name("source").unwrap())
-            .unwrap();
+        let (pipeline, _) = test_pipeline(&path, TRACK_SETTLE);
         let source = gst::parse::bin_from_description(
             "audiotestsrc num-buffers=50 ! audioconvert ! alawenc ! rtppcmapay",
             true,
