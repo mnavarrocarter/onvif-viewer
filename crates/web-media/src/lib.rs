@@ -199,6 +199,81 @@ fn media_decoder_bin(depay: &str, tail: &str) -> Result<gst::Bin, String> {
     Ok(bin)
 }
 
+type Failure = Arc<Mutex<Option<Error>>>;
+/// The top-level pipeline elements each viewer owns (its webrtcbin and media
+/// branch bins), paired with that viewer's own failure slot.
+type ViewerElements = Arc<Mutex<Vec<(gst::Element, Failure)>>>;
+
+fn record(slot: &Mutex<Option<Error>>, failure: Error) {
+    let mut slot = slot.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(failure);
+    }
+}
+
+/// The failure slot of the viewer that owns `source`, if any of its ancestors
+/// is a viewer element.
+fn viewer_failure(viewers: &ViewerElements, source: &gst::Object) -> Option<Failure> {
+    let viewers = viewers.lock().unwrap();
+    let mut current = Some(source.clone());
+    while let Some(object) = current {
+        if let Some((_, failure)) = viewers
+            .iter()
+            .find(|(element, _)| element.upcast_ref::<gst::Object>() == &object)
+        {
+            return Some(Arc::clone(failure));
+        }
+        current = object.parent();
+    }
+    None
+}
+
+// Every viewer adds its own elements to the shared camera pipeline. Errors
+// from those elements fail only that viewer; errors anywhere else (camera
+// source, depayloaders, decoders, the shared transcoder and tees) and EOS fail
+// the stream for every viewer.
+fn monitor(
+    pipeline: &gst::Pipeline,
+    stream: Failure,
+    viewers: ViewerElements,
+) -> Result<(), Error> {
+    pipeline
+        .bus()
+        .ok_or_else(|| error("Could not monitor camera ingest."))?
+        .set_sync_handler(move |_, message| {
+            match message.view() {
+                gst::MessageView::Error(message) => {
+                    let factory = message
+                        .src()
+                        .and_then(|source| source.downcast_ref::<gst::Element>())
+                        .and_then(|element| element.factory())
+                        .map(|factory| factory.name().to_string())
+                        .unwrap_or_else(|| "GStreamer".to_owned());
+                    let category = message.error().kind::<gst::StreamError>();
+                    let reason = message.debug().and_then(|debug| {
+                        ["not-negotiated", "not-linked", "not-supported", "flushing"]
+                            .into_iter()
+                            .find(|reason| debug.contains(reason))
+                    });
+                    match message.src().and_then(|source| viewer_failure(&viewers, source)) {
+                        Some(viewer) => record(
+                            &viewer,
+                            error(format!("Viewer media failed in {factory} ({category:?}, {reason:?}).")),
+                        ),
+                        None => record(
+                            &stream,
+                            error(format!("Camera media failed in {factory} ({category:?}, {reason:?}). Check camera connectivity and GStreamer codec plugins.")),
+                        ),
+                    }
+                }
+                gst::MessageView::Eos(_) => record(&stream, error("Camera media ended.")),
+                _ => {}
+            }
+            gst::BusSyncReply::Drop
+        });
+    Ok(())
+}
+
 /// Owns the registry of shared ingests. Dropping it does not stop retained streams.
 pub struct MediaManager {
     streams: Mutex<HashMap<String, Weak<Inner>>>,
@@ -278,7 +353,8 @@ struct Inner {
     audio: gst::Element,
     tracks: Arc<(Mutex<Tracks>, Condvar)>,
     peers: Mutex<usize>,
-    failure: Arc<Mutex<Option<Error>>>,
+    failure: Failure,
+    viewers: ViewerElements,
     max_peers: usize,
 }
 impl Drop for Inner {
@@ -297,30 +373,8 @@ impl Inner {
         .downcast::<gst::Pipeline>()
         .map_err(|_| error("Could not construct the camera pipeline."))?;
         let failure = Arc::new(Mutex::new(None));
-        let reported_failure = Arc::clone(&failure);
-        pipeline.bus().ok_or_else(|| error("Could not monitor camera ingest."))?
-            .set_sync_handler(move |_, message| {
-                let failure = match message.view() {
-                    gst::MessageView::Error(message) => {
-                        let factory = message.src().and_then(|source| source.downcast_ref::<gst::Element>())
-                            .and_then(|element| element.factory()).map(|factory| factory.name().to_string())
-                            .unwrap_or_else(|| "GStreamer".to_owned());
-                        let category = message.error().kind::<gst::StreamError>();
-                        let reason = message.debug().and_then(|debug| {
-                            ["not-negotiated", "not-linked", "not-supported", "flushing"]
-                                .into_iter().find(|reason| debug.contains(reason))
-                        });
-                        Some(error(format!("Camera media failed in {factory} ({category:?}, {reason:?}). Check camera connectivity and GStreamer codec plugins.")))
-                    },
-                    gst::MessageView::Eos(_) => Some(error("Camera media ended.")),
-                    _ => None,
-                };
-                if let Some(failure) = failure {
-                    let mut reported = reported_failure.lock().unwrap();
-                    if reported.is_none() { *reported = Some(failure); }
-                }
-                gst::BusSyncReply::Drop
-            });
+        let viewers = ViewerElements::default();
+        monitor(&pipeline, Arc::clone(&failure), Arc::clone(&viewers))?;
         let source = pipeline
             .by_name("source")
             .ok_or_else(|| error("Could not configure the camera source."))?;
@@ -431,6 +485,7 @@ impl Inner {
             tracks,
             peers: Mutex::new(0),
             failure,
+            viewers,
             max_peers,
         })
     }
@@ -449,7 +504,8 @@ pub struct Stream {
     inner: Arc<Inner>,
 }
 impl Stream {
-    /// Check for a pipeline failure. Failures remain visible to all viewers.
+    /// Check for a camera-side pipeline failure, which every viewer shares and
+    /// which remains visible. A single viewer's failure closes only its [`Peer`].
     pub fn check(&self) -> Result<(), Error> {
         self.inner.check()
     }
@@ -685,6 +741,75 @@ fn signal_promise(
     }
 }
 
+// The viewer branch's side of a shared tee. A tee stops feeding every branch
+// when one returns a fatal flow, and refuses a new camera format when any
+// branch refuses it, so either would let one viewer stop the shared ingest.
+// This pad accepts whatever the camera sends, records a failure for this
+// viewer alone, and reports the data to the tee as handled.
+fn viewer_input(target: &gst::Pad, failure: Failure) -> Result<gst::GhostPad, Error> {
+    let chain_failure = Arc::clone(&failure);
+    let list_failure = Arc::clone(&failure);
+    Ok(gst::GhostPad::builder_with_target(target)
+        .map_err(|_| error("Could not configure the WebRTC media branch input."))?
+        .name("sink")
+        .chain_function(move |pad, parent, buffer| {
+            isolate(&chain_failure, || {
+                gst::ProxyPad::chain_default(pad, parent, buffer)
+            })
+        })
+        .chain_list_function(move |pad, parent, list| {
+            isolate(&list_failure, || {
+                gst::ProxyPad::chain_list_default(pad, parent, list)
+            })
+        })
+        .event_function(move |pad, parent, event| {
+            let sticky = event.is_sticky();
+            if gst::Pad::event_default(pad, parent, event) {
+                true
+            } else if sticky {
+                record(
+                    &failure,
+                    error("The viewer could not accept the camera media format."),
+                );
+                true
+            } else {
+                false
+            }
+        })
+        // Caps the viewer cannot handle fail the viewer above, not the camera.
+        .query_function(|pad, parent, query| match query.view_mut() {
+            gst::QueryViewMut::AcceptCaps(query) => {
+                query.set_result(true);
+                true
+            }
+            gst::QueryViewMut::Caps(query) => {
+                let caps = query.filter_owned().unwrap_or_else(gst::Caps::new_any);
+                query.set_result(&caps);
+                true
+            }
+            _ => gst::Pad::query_default(pad, parent, query),
+        })
+        .build())
+}
+
+fn isolate(
+    failure: &Mutex<Option<Error>>,
+    push: impl FnOnce() -> Result<gst::FlowSuccess, gst::FlowError>,
+) -> Result<gst::FlowSuccess, gst::FlowError> {
+    if failure.lock().unwrap().is_some() {
+        return Ok(gst::FlowSuccess::Ok);
+    }
+    match push() {
+        Ok(success) => Ok(success),
+        // The branch is being torn down; nothing failed.
+        Err(gst::FlowError::Flushing) => Ok(gst::FlowSuccess::Ok),
+        Err(flow) => {
+            record(failure, error(format!("Viewer media stopped ({flow:?}).")));
+            Ok(gst::FlowSuccess::Ok)
+        }
+    }
+}
+
 struct Branch {
     tee: gst::Element,
     tee_pad: gst::Pad,
@@ -697,6 +822,7 @@ pub struct Peer {
     webrtc: gst::Element,
     uses_transcode: bool,
     branches: Mutex<Vec<Branch>>,
+    failure: Failure,
 }
 impl Peer {
     fn new(inner: Arc<Inner>) -> Result<Self, Error> {
@@ -710,20 +836,30 @@ impl Peer {
             }
         };
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
-        if inner.pipeline.add(&webrtc).is_err() {
-            *inner.peers.lock().unwrap() -= 1;
-            return Err(error("Could not add the WebRTC connection."));
-        }
         let peer = Self {
             inner,
             webrtc,
             uses_transcode: false,
             branches: Mutex::new(Vec::new()),
+            failure: Arc::new(Mutex::new(None)),
         };
+        // Register before the element can post errors to the shared bus.
+        peer.own(&peer.webrtc);
+        peer.inner
+            .pipeline
+            .add(&peer.webrtc)
+            .map_err(|_| error("Could not add the WebRTC connection."))?;
         peer.webrtc
             .sync_state_with_parent()
             .map_err(|_| error("Could not start the WebRTC connection. Check ICE plugins."))?;
         Ok(peer)
+    }
+    fn own(&self, element: &impl IsA<gst::Element>) {
+        self.inner
+            .viewers
+            .lock()
+            .unwrap()
+            .push((element.clone().upcast(), Arc::clone(&self.failure)));
     }
     fn enable_video_transcoding(&mut self) {
         let guard = self.inner.video_valve.lock().unwrap();
@@ -769,8 +905,21 @@ impl Peer {
         } else {
             ""
         };
-        let bin = gst::parse::bin_from_description(&format!("queue max-size-buffers=30 max-size-bytes=0 max-size-time=0 leaky=downstream ! {input_filter}{pay} pt={pt} ! capsfilter name=filter"), true)
+        let bin = gst::parse::bin_from_description(&format!("queue name=branch_input max-size-buffers=30 max-size-bytes=0 max-size-time=0 leaky=downstream ! {input_filter}{pay} pt={pt} ! capsfilter name=filter"), false)
             .map_err(|_| error("Could not construct a WebRTC media branch. Check GStreamer RTP plugins."))?;
+        let pad = |element: &str, pad: &str| {
+            bin.by_name(element)
+                .and_then(|element| element.static_pad(pad))
+                .ok_or_else(|| error("The WebRTC media branch is missing a pad."))
+        };
+        let output = gst::GhostPad::builder_with_target(&pad("filter", "src")?)
+            .map_err(|_| error("Could not configure the WebRTC media branch."))?
+            .name("src")
+            .build();
+        let input = viewer_input(&pad("branch_input", "sink")?, Arc::clone(&self.failure))?;
+        bin.add_pad(&output)
+            .and_then(|_| bin.add_pad(&input))
+            .map_err(|_| error("Could not configure the WebRTC media branch."))?;
         if let Some(expected) = expected_input {
             bin.by_name("input")
                 .ok_or_else(|| error("Could not constrain camera H.264 caps."))?
@@ -780,6 +929,7 @@ impl Peer {
         bin.by_name("filter")
             .ok_or_else(|| error("Could not configure RTP caps."))?
             .set_property("caps", &filter_caps);
+        self.own(&bin);
         self.inner
             .pipeline
             .add(&bin)
@@ -823,13 +973,16 @@ impl Peer {
             .map_err(|_| error("Could not start the WebRTC media branch."))?;
         Ok(())
     }
-    /// True after WebRTC reports failure or closure. Disconnected may be transient.
+    /// True after WebRTC reports failure or closure, or after this viewer's own
+    /// media elements failed. Disconnected may be transient.
     pub fn is_closed(&self) -> bool {
-        matches!(
-            self.webrtc
-                .property::<webrtc::WebRTCPeerConnectionState>("connection-state"),
-            webrtc::WebRTCPeerConnectionState::Failed | webrtc::WebRTCPeerConnectionState::Closed
-        )
+        self.failure.lock().unwrap().is_some()
+            || matches!(
+                self.webrtc
+                    .property::<webrtc::WebRTCPeerConnectionState>("connection-state"),
+                webrtc::WebRTCPeerConnectionState::Failed
+                    | webrtc::WebRTCPeerConnectionState::Closed
+            )
     }
 }
 impl Drop for Peer {
@@ -874,16 +1027,27 @@ impl Drop for Peer {
         }
         let _ = self.webrtc.set_state(gst::State::Null);
         let _ = self.inner.pipeline.remove(&self.webrtc);
+        // Only now that its elements left the pipeline can they no longer
+        // post errors that would otherwise be blamed on the shared stream.
+        self.inner
+            .viewers
+            .lock()
+            .unwrap()
+            .retain(|(_, failure)| !Arc::ptr_eq(failure, &self.failure));
         *self.inner.peers.lock().unwrap() -= 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn shared_h264_passthrough_and_transcoding_are_independent() {
+    use super::*;
+
+    const TEST_CAMERA: &str = "videotestsrc is-live=true ! videoconvert ! capsfilter name=format caps=video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! video/x-h264,profile=constrained-baseline ! h264parse";
+
+    /// A shared stream fed by a test camera, monitored like a real ingest.
+    fn test_stream() -> (Stream, gst::Element) {
         gst::init().unwrap();
-        let pipeline = gst::parse::launch("videotestsrc is-live=true ! videoconvert ! video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast ! video/x-h264,profile=constrained-baseline ! h264parse ! tee name=raw_video allow-not-linked=true tee name=video allow-not-linked=true tee name=audio allow-not-linked=true")
+        let pipeline = gst::parse::launch(&format!("{TEST_CAMERA} ! tee name=raw_video allow-not-linked=true tee name=video allow-not-linked=true tee name=audio allow-not-linked=true"))
             .unwrap().downcast::<gst::Pipeline>().unwrap();
         let raw_video = pipeline.by_name("raw_video").unwrap();
         let video = pipeline.by_name("video").unwrap();
@@ -899,6 +1063,9 @@ mod tests {
         pipeline.add(&transcode).unwrap();
         raw_video.link(&transcode).unwrap();
         transcode.link(&video).unwrap();
+        let failure = Failure::default();
+        let viewers = ViewerElements::default();
+        monitor(&pipeline, Arc::clone(&failure), Arc::clone(&viewers)).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         let stream = Stream {
             inner: Arc::new(Inner {
@@ -917,96 +1084,296 @@ mod tests {
                     Condvar::new(),
                 )),
                 peers: Mutex::new(0),
-                failure: Arc::new(Mutex::new(None)),
+                failure,
+                viewers,
                 max_peers: 4,
             }),
         };
-        let receiver = gst::parse::launch("webrtcbin name=receiver bundle-policy=max-bundle rtph264depay name=depay ! decodebin ! videoconvert ! fakesink name=output sync=false")
-            .unwrap().downcast::<gst::Pipeline>().unwrap();
-        let webrtc = receiver.by_name("receiver").unwrap();
-        let depay = receiver.by_name("depay").unwrap();
-        webrtc.connect_pad_added(move |_, pad| {
-            let sink = depay.static_pad("sink").unwrap();
-            if !sink.is_linked() {
-                let _ = pad.link(&sink);
+        (stream, valve)
+    }
+
+    /// A WebRTC receiver that signals every decoded frame.
+    struct Receiver {
+        pipeline: gst::Pipeline,
+        webrtc: gst::Element,
+        frames: mpsc::Receiver<()>,
+    }
+    impl Receiver {
+        fn new(profile_level_id: &str) -> Self {
+            let pipeline = gst::parse::launch("webrtcbin name=receiver bundle-policy=max-bundle rtph264depay name=depay ! decodebin ! videoconvert ! fakesink name=output sync=false")
+                .unwrap().downcast::<gst::Pipeline>().unwrap();
+            let webrtc = pipeline.by_name("receiver").unwrap();
+            let depay = pipeline.by_name("depay").unwrap();
+            webrtc.connect_pad_added(move |_, pad| {
+                let sink = depay.static_pad("sink").unwrap();
+                if !sink.is_linked() {
+                    let _ = pad.link(&sink);
+                }
+            });
+            let (frame_tx, frames) = mpsc::sync_channel(1);
+            pipeline
+                .by_name("output")
+                .unwrap()
+                .static_pad("sink")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    let _ = frame_tx.try_send(());
+                    gst::PadProbeReturn::Ok
+                });
+            let wanted = gst::Caps::builder("application/x-rtp")
+                .field("media", "video")
+                .field("encoding-name", "H264")
+                .field("clock-rate", 90_000i32)
+                .field("payload", 102i32)
+                .field("packetization-mode", "1")
+                .field("profile-level-id", profile_level_id)
+                .build();
+            webrtc.emit_by_name::<webrtc::WebRTCRTPTransceiver>(
+                "add-transceiver",
+                &[&webrtc::WebRTCRTPTransceiverDirection::Recvonly, &wanted],
+            );
+            pipeline.set_state(gst::State::Playing).unwrap();
+            Self {
+                pipeline,
+                webrtc,
+                frames,
             }
-        });
-        let output = receiver
-            .by_name("output")
-            .unwrap()
-            .static_pad("sink")
-            .unwrap();
-        let (frame_tx, frame_rx) = mpsc::sync_channel(1);
-        output.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-            let _ = frame_tx.try_send(());
-            gst::PadProbeReturn::Ok
-        });
-        let wanted = gst::Caps::builder("application/x-rtp")
-            .field("media", "video")
-            .field("encoding-name", "H264")
-            .field("clock-rate", 90_000i32)
-            .field("payload", 102i32)
-            .field("packetization-mode", "1")
-            .field("profile-level-id", "42e01f")
-            .build();
-        webrtc.emit_by_name::<webrtc::WebRTCRTPTransceiver>(
-            "add-transceiver",
-            &[&webrtc::WebRTCRTPTransceiverDirection::Recvonly, &wanted],
-        );
-        receiver.set_state(gst::State::Playing).unwrap();
-        let (offer_tx, offer_rx) = mpsc::sync_channel(1);
-        let promise = gst::Promise::with_change_func(move |reply| {
-            let offer = reply
-                .ok()
-                .flatten()
-                .and_then(|reply| reply.get::<webrtc::WebRTCSessionDescription>("offer").ok());
-            let _ = offer_tx.send(offer);
-        });
-        webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
-        let offer = offer_rx.recv_timeout(TIMEOUT).unwrap().unwrap();
-        let (gather_tx, gather_rx) = mpsc::sync_channel(1);
-        let notify = webrtc.connect_notify(Some("ice-gathering-state"), move |peer, _| {
-            if peer.property::<webrtc::WebRTCICEGatheringState>("ice-gathering-state")
-                == webrtc::WebRTCICEGatheringState::Complete
-            {
-                let _ = gather_tx.try_send(());
-            }
-        });
-        signal_promise(&webrtc, "set-local-description", Some(&offer), false).unwrap();
-        gather_rx.recv_timeout(TIMEOUT).unwrap();
-        webrtc.disconnect(notify);
-        let offer = webrtc
-            .property::<Option<webrtc::WebRTCSessionDescription>>("local-description")
-            .unwrap()
-            .sdp()
-            .as_text()
-            .unwrap();
+        }
+
+        fn offer(&self) -> String {
+            let (offer_tx, offer_rx) = mpsc::sync_channel(1);
+            let promise = gst::Promise::with_change_func(move |reply| {
+                let offer = reply
+                    .ok()
+                    .flatten()
+                    .and_then(|reply| reply.get::<webrtc::WebRTCSessionDescription>("offer").ok());
+                let _ = offer_tx.send(offer);
+            });
+            self.webrtc
+                .emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
+            let offer = offer_rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+            let (gather_tx, gather_rx) = mpsc::sync_channel(1);
+            let notify = self
+                .webrtc
+                .connect_notify(Some("ice-gathering-state"), move |peer, _| {
+                    if peer.property::<webrtc::WebRTCICEGatheringState>("ice-gathering-state")
+                        == webrtc::WebRTCICEGatheringState::Complete
+                    {
+                        let _ = gather_tx.try_send(());
+                    }
+                });
+            signal_promise(&self.webrtc, "set-local-description", Some(&offer), false).unwrap();
+            gather_rx.recv_timeout(TIMEOUT).unwrap();
+            self.webrtc.disconnect(notify);
+            self.webrtc
+                .property::<Option<webrtc::WebRTCSessionDescription>>("local-description")
+                .unwrap()
+                .sdp()
+                .as_text()
+                .unwrap()
+        }
+
+        fn connect(&self, stream: &Stream) -> Peer {
+            let (peer, answer) = stream.add_peer(&self.offer()).unwrap();
+            let answer = webrtc::WebRTCSessionDescription::new(
+                webrtc::WebRTCSDPType::Answer,
+                sdp::SDPMessage::parse_buffer(answer.as_bytes()).unwrap(),
+            );
+            signal_promise(&self.webrtc, "set-remote-description", Some(&answer), false).unwrap();
+            peer
+        }
+
+        /// Wait for a frame decoded after this call.
+        fn expect_new_frame(&self, within: Duration, context: &str) {
+            while self.frames.try_recv().is_ok() {}
+            self.frames
+                .recv_timeout(within)
+                .unwrap_or_else(|_| panic!("{context}"));
+        }
+    }
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            let _ = self.pipeline.set_state(gst::State::Null);
+        }
+    }
+
+    fn wait_until_closed(peer: &Peer, context: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !peer.is_closed() {
+            assert!(Instant::now() < deadline, "{context}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn shared_h264_passthrough_and_transcoding_are_independent() {
+        let (stream, valve) = test_stream();
+        let receiver = Receiver::new("42e01f");
+        let offer = receiver.offer();
         let (direct, answer) = stream.add_peer(&offer).unwrap();
         let answer = webrtc::WebRTCSessionDescription::new(
             webrtc::WebRTCSDPType::Answer,
             sdp::SDPMessage::parse_buffer(answer.as_bytes()).unwrap(),
         );
-        signal_promise(&webrtc, "set-remote-description", Some(&answer), false).unwrap();
+        signal_promise(
+            &receiver.webrtc,
+            "set-remote-description",
+            Some(&answer),
+            false,
+        )
+        .unwrap();
         assert!(!direct.uses_transcode);
         assert!(valve.property::<bool>("drop"));
-        frame_rx
-            .recv_timeout(Duration::from_secs(15))
-            .expect("passthrough receiver decoded no frames");
+        receiver.expect_new_frame(
+            Duration::from_secs(15),
+            "passthrough receiver decoded no frames",
+        );
         let fallback_offer = offer.replace("profile-level-id=42e01f", "profile-level-id=42001f");
         let (fallback, _) = stream.add_peer(&fallback_offer).unwrap();
         assert!(fallback.uses_transcode);
         assert!(!valve.property::<bool>("drop"));
         drop(fallback);
         assert!(valve.property::<bool>("drop"));
-        while frame_rx.try_recv().is_ok() {}
-        frame_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("passthrough stopped when another viewer left");
+        receiver.expect_new_frame(
+            Duration::from_secs(5),
+            "passthrough stopped when another viewer left",
+        );
         drop(direct);
-        receiver.set_state(gst::State::Null).unwrap();
     }
 
-    use super::*;
+    #[test]
+    fn one_viewer_failure_leaves_other_viewers_playing() {
+        let (stream, _) = test_stream();
+        let receivers: Vec<_> = (0..3).map(|_| Receiver::new("42e01f")).collect();
+        let peers: Vec<_> = receivers.iter().map(|r| r.connect(&stream)).collect();
+        for receiver in &receivers {
+            receiver.expect_new_frame(Duration::from_secs(15), "a viewer decoded no frames");
+        }
+
+        // Make the second viewer's branch fail as a rejected format would: its
+        // queue gets a fatal flow return, posts an error and refuses more data.
+        let failing = &peers[1];
+        let queue_output = failing.branches.lock().unwrap()[0]
+            .bin
+            .by_name("branch_input")
+            .unwrap()
+            .static_pad("src")
+            .unwrap();
+        queue_output.add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            info.data.take();
+            info.flow_res = Err(gst::FlowError::NotNegotiated);
+            gst::PadProbeReturn::Handled
+        });
+        wait_until_closed(failing, "the failing viewer was not closed");
+
+        for index in [0, 2] {
+            receivers[index].expect_new_frame(
+                Duration::from_secs(5),
+                "another viewer stopped playing after one viewer failed",
+            );
+            assert!(!peers[index].is_closed(), "another viewer was closed");
+        }
+        assert!(
+            stream.check().is_ok(),
+            "one viewer's failure failed the shared stream: {:?}",
+            stream.check().err()
+        );
+    }
+
+    #[test]
+    fn viewer_element_errors_close_only_that_viewer() {
+        let (stream, _) = test_stream();
+        let receivers: Vec<_> = (0..2).map(|_| Receiver::new("42e01f")).collect();
+        let peers: Vec<_> = receivers.iter().map(|r| r.connect(&stream)).collect();
+        let post_error = |element: &gst::Element| {
+            gst::element_error!(element, gst::StreamError::Failed, ("test failure"));
+        };
+
+        // An element nested inside the first viewer's webrtcbin, as when its
+        // DTLS or ICE transport fails.
+        let nested = peers[0]
+            .webrtc
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .iterate_recurse()
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|element| element.parent().as_ref() != Some(peers[0].webrtc.upcast_ref()))
+            .expect("webrtcbin has no nested elements");
+        post_error(&nested);
+        assert!(peers[0].is_closed());
+        assert!(!peers[1].is_closed());
+        assert!(stream.check().is_ok());
+
+        // An element of the second viewer's own media branch.
+        let payloader = peers[1].branches.lock().unwrap()[0]
+            .bin
+            .iterate_elements()
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|element| element.factory().is_some_and(|f| f.name() == "rtph264pay"))
+            .unwrap();
+        post_error(&payloader);
+        assert!(peers[1].is_closed());
+        assert!(stream.check().is_ok());
+
+        // Camera-side errors still fail the stream for everyone.
+        let camera = stream
+            .inner
+            .pipeline
+            .iterate_elements()
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|element| {
+                element
+                    .factory()
+                    .is_some_and(|f| f.name() == "videotestsrc")
+            })
+            .unwrap();
+        post_error(&camera);
+        assert!(stream.check().is_err());
+    }
+
+    #[test]
+    fn camera_format_change_closes_only_passthrough_viewers() {
+        let (stream, _) = test_stream();
+        let direct_receiver = Receiver::new("42e01f");
+        let direct = direct_receiver.connect(&stream);
+        let transcoded_receiver = Receiver::new("42001f");
+        let transcoded = transcoded_receiver.connect(&stream);
+        assert!(!direct.uses_transcode);
+        assert!(transcoded.uses_transcode);
+        direct_receiver.expect_new_frame(Duration::from_secs(15), "passthrough decoded no frames");
+        transcoded_receiver
+            .expect_new_frame(Duration::from_secs(15), "transcoding decoded no frames");
+
+        // The passthrough branch only accepts the exact format it negotiated.
+        stream
+            .inner
+            .pipeline
+            .by_name("format")
+            .unwrap()
+            .set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 640i32)
+                    .field("height", 480i32)
+                    .field("framerate", gst::Fraction::new(15, 1))
+                    .build(),
+            );
+        wait_until_closed(&direct, "the passthrough viewer was not closed");
+
+        transcoded_receiver.expect_new_frame(
+            Duration::from_secs(10),
+            "the transcoding viewer stopped after the camera format changed",
+        );
+        assert!(!transcoded.is_closed(), "the transcoding viewer was closed");
+        assert!(
+            stream.check().is_ok(),
+            "a passthrough viewer's rejected format failed the shared stream: {:?}",
+            stream.check().err()
+        );
+    }
 
     #[test]
     fn reopening_the_transcoder_after_a_long_close_does_not_flood_duplicates() {
