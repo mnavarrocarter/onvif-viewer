@@ -331,7 +331,16 @@ pub fn open(
             ui.load_information(&info_source);
         }
     });
-    ui.load_information(&source);
+    if source.needs_credentials {
+        ui.status.add_css_class("error");
+        ui.status.set_text(
+            "The saved password for this camera is missing from GNOME Keyring. Enter it and save, or remove the camera.",
+        );
+        ui.info_status
+            .set_text("Save the camera password to load device information.");
+    } else {
+        ui.load_information(&source);
+    }
     let weak = Rc::downgrade(&ui);
     let id = source.id;
     ui.remove.connect_clicked(move |_| {
@@ -358,7 +367,10 @@ pub fn open(
         updated.address = address;
         updated.username = ui.username.text().to_string();
         updated.password = ui.password.text().to_string();
-        if updated.address == source.address
+        // Entered credentials are verified below and then replace the missing secret.
+        updated.needs_credentials = false;
+        if !source.needs_credentials
+            && updated.address == source.address
             && updated.username == source.username
             && updated.password == source.password
         {

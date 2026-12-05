@@ -18,6 +18,10 @@ pub struct Source {
     pub serial: String,
     pub profiles: Vec<onvif::Profile>,
     pub selected_profile: Option<String>,
+    /// The saved password is missing from the keyring, so `password` is empty.
+    /// Updating such a source keeps its secret missing until new credentials
+    /// are saved with this flag cleared.
+    pub needs_credentials: bool,
 }
 
 impl Source {
@@ -289,16 +293,25 @@ impl PersistentStore {
             ));
         }
 
-        let key = uuid::Uuid::new_v4().to_string();
-        // Commit the intent before touching Secret Service. If the process stops
-        // at any point, the next opener can safely delete this orphan.
-        self.db
-            .execute(
-                "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
-                [&key],
-            )
-            .map_err(|_| database_error())?;
-        self.secrets.set(&key, &source.password)?;
+        // A source whose secret is missing keeps its key, so metadata changes such
+        // as a profile switch never replace the lost password with an empty one.
+        let keep_key = old_key.clone().filter(|_| source.needs_credentials);
+        let key = match &keep_key {
+            Some(key) => key.clone(),
+            None => {
+                let key = uuid::Uuid::new_v4().to_string();
+                // Commit the intent before touching Secret Service. If the process stops
+                // at any point, the next opener can safely delete this orphan.
+                self.db
+                    .execute(
+                        "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
+                        [&key],
+                    )
+                    .map_err(|_| database_error())?;
+                self.secrets.set(&key, &source.password)?;
+                key
+            }
+        };
         let tx = self.db.transaction().map_err(|_| database_error())?;
         if update {
             tx.execute(
@@ -336,7 +349,7 @@ impl PersistentStore {
         }
         tx.execute("DELETE FROM secret_cleanup WHERE secret_key=?1", [&key])
             .map_err(|_| database_error())?;
-        if let Some(old_key) = old_key {
+        if let Some(old_key) = old_key.filter(|_| keep_key.is_none()) {
             tx.execute(
                 "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
                 [&old_key],
@@ -377,9 +390,11 @@ impl SourceStore for PersistentStore {
             let (id, name, address, username, model, serial, selected_profile, key) =
                 row.map_err(|_| database_error())?;
             Self::validate_address(&address)?;
-            let password = self.secrets.get(&key)?.ok_or_else(|| error(
-                "A camera password is missing from GNOME Keyring. Restore the keyring or re-add the camera"
-            ))?;
+            // A missing secret affects only this camera; an unreachable keyring
+            // still fails the whole load so a retry can recover every password.
+            let password = self.secrets.get(&key)?;
+            let needs_credentials = password.is_none();
+            let password = password.unwrap_or_default();
             let mut profiles = self.db.prepare(
                 "SELECT token, name, width, height, codec, audio_codec FROM profiles WHERE source_id=?1 ORDER BY position"
             ).map_err(|_| database_error())?;
@@ -407,6 +422,7 @@ impl SourceStore for PersistentStore {
                 serial,
                 profiles,
                 selected_profile,
+                needs_credentials,
             });
         }
         sources.sort_by_key(|source| source.id);
@@ -709,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_unavailable_secret_is_reported_without_leaking_values() {
+    fn unavailable_keyring_is_reported_without_leaking_values() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = FakeSecrets::default();
         let mut store = persistent(dir.path(), &secrets);
@@ -718,12 +734,74 @@ mod tests {
         let message = store.list().err().unwrap().to_string();
         assert!(message.contains("Unlock GNOME Keyring"));
         assert!(!message.contains("private-value"));
-        {
-            let mut state = secrets.0.lock().unwrap();
-            state.fail_get = false;
-            state.values.clear();
+    }
+
+    fn secret_key(store: &PersistentStore, id: u64) -> String {
+        store
+            .db
+            .query_row(
+                "SELECT secret_key FROM sources WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_secret_marks_only_that_source_and_can_be_repaired_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        for id in 1..=3 {
+            store
+                .insert(source(id, "user", &format!("password-{id}")))
+                .unwrap();
         }
-        assert!(store.list().err().unwrap().to_string().contains("missing"));
+        let lost = secret_key(&store, 2);
+        secrets.0.lock().unwrap().values.remove(&lost);
+        drop(store);
+
+        let mut store = persistent(dir.path(), &secrets);
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 3);
+        for camera in &cameras {
+            let missing = camera.id == 2;
+            assert_eq!(camera.needs_credentials, missing);
+            let password = if missing {
+                String::new()
+            } else {
+                format!("password-{}", camera.id)
+            };
+            assert_eq!(camera.password, password);
+            assert_eq!(camera.name, format!("Camera {}", camera.id));
+        }
+
+        // Metadata changes keep the secret missing instead of saving an empty password.
+        let mut camera = cameras[1].clone();
+        camera.selected_profile = Some("profile".into());
+        store.update(camera).unwrap();
+        assert_eq!(secret_key(&store, 2), lost);
+        assert!(!secrets.0.lock().unwrap().values.contains_key(&lost));
+        let mut camera = store.list().unwrap().remove(1);
+        assert!(camera.needs_credentials);
+        assert_eq!(camera.selected_profile.as_deref(), Some("profile"));
+
+        // Saving new credentials clears the state.
+        camera.password = "restored".into();
+        camera.needs_credentials = false;
+        store.update(camera).unwrap();
+        let camera = store.list().unwrap().remove(1);
+        assert!(!camera.needs_credentials);
+        assert_eq!(camera.password, "restored");
+
+        // A source with a missing secret can be removed.
+        let lost = secret_key(&store, 3);
+        secrets.0.lock().unwrap().values.remove(&lost);
+        assert!(store.list().unwrap()[2].needs_credentials);
+        store.remove(3).unwrap();
+        let ids: Vec<_> = store.list().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
     }
 
     fn source(id: u64, username: &str, password: &str) -> Source {
@@ -737,6 +815,7 @@ mod tests {
             serial: "Serial".into(),
             profiles: Vec::new(),
             selected_profile: None,
+            needs_credentials: false,
         }
     }
 
