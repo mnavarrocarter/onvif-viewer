@@ -108,19 +108,26 @@ fn drive(
 
     let mut announced = false;
     let mut stopping_since = None;
+    let mut eos_sent = false;
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) | Err(TryRecvError::Disconnected) if stopping_since.is_none() => {
                 // Held tracks would also hold back EOS, so release them first.
                 gate.open();
-                // EOS lets matroskamux write its indexes before the file is closed.
-                if !pipeline.send_event(gst::event::Eos::new()) {
-                    let _ = pipeline.set_state(gst::State::Null);
-                    return Err("Could not finalize the recording.".into());
-                }
                 stopping_since = Some(Instant::now());
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) | Ok(_) => {}
+        }
+        // EOS lets matroskamux write its indexes before the file is closed.
+        // It waits until the pipeline is playing: sending it while the sink
+        // is still prerolling can deadlock, because the event holds the
+        // pipeline's state lock that completing the preroll needs.
+        if stopping_since.is_some() && announced && !eos_sent {
+            if !pipeline.send_event(gst::event::Eos::new()) {
+                let _ = pipeline.set_state(gst::State::Null);
+                return Err("Could not finalize the recording.".into());
+            }
+            eos_sent = true;
         }
         if stopping_since.is_some_and(|started| started.elapsed() > STOP_TIMEOUT) {
             let _ = pipeline.set_state(gst::State::Null);
