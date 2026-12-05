@@ -1,0 +1,38 @@
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  title:
+    name: Title
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # The squash-merged commit on main takes the PR title, so release-please
+      # reads it to pick the next version and write the changelog.
+      - name: Check the pull request title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$TITLE" | .github/scripts/check-commit-headers.sh
+
+  commits:
+    name: Commits
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Merge commits from updating the branch are skipped; squash merging
+      # drops them from main.
+      - name: Check commit messages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" \
+            --jq '.[] | select(.parents | length == 1) | .commit.message | split("\n")[0]' \
+            | .github/scripts/check-commit-headers.sh
