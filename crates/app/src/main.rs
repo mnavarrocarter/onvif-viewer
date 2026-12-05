@@ -305,12 +305,7 @@ impl Library {
             }
         });
         for tile in removed {
-            tile.ptz.shutdown();
-            tile.resume.set(false);
-            tile.playback.close();
-            if let Some(child) = tile.widget.parent() {
-                self.grid.remove(&child);
-            }
+            self.close_tile(&tile);
         }
         if let Some(button) = self.header_add.upgrade() {
             button.set_visible(!sources.is_empty());
@@ -342,6 +337,17 @@ impl Library {
                 tile
             };
             tile.update_play_button();
+        }
+    }
+
+    /// Stops a tile's stream, PTZ, and recording (finalizing it) and removes it
+    /// from the grid.
+    fn close_tile(&self, tile: &Tile) {
+        tile.ptz.shutdown();
+        tile.resume.set(false);
+        tile.playback.close();
+        if let Some(child) = tile.widget.parent() {
+            self.grid.remove(&child);
         }
     }
 
@@ -648,6 +654,57 @@ impl Library {
         windows.push(feed.downgrade());
     }
 
+    fn apply_loaded(self: &Rc<Self>, sources: Vec<Source>) {
+        let loaded_next = sources
+            .iter()
+            .map(|source| source.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1);
+        self.next_id.set(match (self.next_id.get(), loaded_next) {
+            (Some(current), Some(loaded)) => Some(current.max(loaded)),
+            _ => None,
+        });
+        {
+            let previous = self.sources.borrow();
+            self.feeds.borrow_mut().retain(|id, windows| {
+                let Some(source) = sources.iter().find(|source| source.id == *id) else {
+                    if let Some(tile) = self.tiles.borrow().get(id) {
+                        tile.resume.set(false);
+                    }
+                    for window in windows.iter().filter_map(|window| window.upgrade()) {
+                        window.close();
+                    }
+                    return false;
+                };
+                if previous
+                    .iter()
+                    .find(|old| old.id == *id)
+                    .is_none_or(|old| !same_source(old, source))
+                {
+                    windows.retain(|window| {
+                        if let Some(window) = window.upgrade() {
+                            feed::change_profile(&window, source.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                true
+            });
+        }
+        *self.sources.borrow_mut() = sources;
+        self.ready.set(true);
+        self.empty_add.set_sensitive(true);
+        if let Some(button) = self.header_add.upgrade() {
+            button.set_sensitive(true);
+        }
+        self.refresh();
+    }
+
+    /// Shows the loading page while the library loads. Used only while the grid
+    /// is not usable; a failed change resyncs with `resync` instead.
     fn load(self: &Rc<Self>, done: impl FnOnce(StoreResult<()>) + 'static) {
         if self.loading.replace(true) {
             done(Err(
@@ -656,6 +713,16 @@ impl Library {
             return;
         }
         self.ready.set(false);
+        // Nothing may keep streaming or recording behind the loading page.
+        let tiles: Vec<_> = self
+            .tiles
+            .borrow_mut()
+            .drain()
+            .map(|(_, tile)| tile)
+            .collect();
+        for tile in tiles {
+            self.close_tile(&tile);
+        }
         self.stack.set_visible_child_name("loading");
         self.empty_add.set_sensitive(false);
         if let Some(button) = self.header_add.upgrade() {
@@ -673,55 +740,7 @@ impl Library {
             library.loading.set(false);
             match result {
                 Ok(sources) => {
-                    let loaded_next = sources
-                        .iter()
-                        .map(|source| source.id)
-                        .max()
-                        .unwrap_or(0)
-                        .checked_add(1);
-                    library
-                        .next_id
-                        .set(match (library.next_id.get(), loaded_next) {
-                            (Some(current), Some(loaded)) => Some(current.max(loaded)),
-                            _ => None,
-                        });
-                    {
-                        let previous = library.sources.borrow();
-                        library.feeds.borrow_mut().retain(|id, windows| {
-                            let Some(source) = sources.iter().find(|source| source.id == *id)
-                            else {
-                                if let Some(tile) = library.tiles.borrow().get(id) {
-                                    tile.resume.set(false);
-                                }
-                                for window in windows.iter().filter_map(|window| window.upgrade()) {
-                                    window.close();
-                                }
-                                return false;
-                            };
-                            if previous
-                                .iter()
-                                .find(|old| old.id == *id)
-                                .is_none_or(|old| !same_source(old, source))
-                            {
-                                windows.retain(|window| {
-                                    if let Some(window) = window.upgrade() {
-                                        feed::change_profile(&window, source.clone());
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                });
-                            }
-                            true
-                        });
-                    }
-                    *library.sources.borrow_mut() = sources;
-                    library.ready.set(true);
-                    library.empty_add.set_sensitive(true);
-                    if let Some(button) = library.header_add.upgrade() {
-                        button.set_sensitive(true);
-                    }
-                    library.refresh();
+                    library.apply_loaded(sources);
                     done(Ok(()));
                 }
                 Err(error) => {
@@ -759,18 +778,36 @@ impl Library {
                 let _ = done.send(Ok(()));
             }
             Err(error) => {
-                let after_load = Rc::clone(&library);
-                library.load(move |reload| {
-                        after_load.busy.set(false);
-                        let message = match reload {
-                            Ok(()) => format!("{error}\n\nThe library was reloaded; check the camera before retrying."),
-                            Err(reload_error) => format!("{error}\n\nCould not reload the library: {reload_error}\nRetry loading it; if a dialog is open, close it first."),
-                        };
-                        let _ = done.send(Err(message));
-                    });
+                let after_resync = Rc::clone(&library);
+                library.resync(move || {
+                    after_resync.busy.set(false);
+                    let _ = done.send(Err(error));
+                });
             }
         });
         result
+    }
+
+    /// Reloads the library after a failed change without leaving the grid, in
+    /// case the store committed part of it. If the reload fails too, the grid
+    /// keeps its current cameras.
+    fn resync(self: &Rc<Self>, done: impl FnOnce() + 'static) {
+        if self.loading.replace(true) {
+            done();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if let Some(store) = &self.store {
+            let _ = store.send(StoreRequest::Load(tx));
+        }
+        let library = Rc::clone(self);
+        await_store(rx, move |result| {
+            library.loading.set(false);
+            if let Ok(sources) = result {
+                library.apply_loaded(sources);
+            }
+            done();
+        });
     }
 
     fn insert_source(self: &Rc<Self>, source: Source) -> mpsc::Receiver<StoreResult<()>> {

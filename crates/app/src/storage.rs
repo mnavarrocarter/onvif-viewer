@@ -1,4 +1,6 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -150,6 +152,10 @@ pub struct PersistentStore {
     db: Connection,
     lock_path: PathBuf,
     secrets: Box<dyn Secrets>,
+    // Passwords this store last read from or wrote to each secret key. Updates
+    // that keep the password reuse the key without touching Secret Service, so
+    // metadata changes work while the keyring is locked.
+    known: RefCell<HashMap<String, String>>,
 }
 
 impl PersistentStore {
@@ -202,6 +208,7 @@ impl PersistentStore {
             db,
             lock_path,
             secrets,
+            known: RefCell::default(),
         };
         store.cleanup()?;
         drop(lock);
@@ -234,6 +241,7 @@ impl PersistentStore {
             .map_err(|_| database_error())?;
         drop(statement);
         for key in keys {
+            self.known.borrow_mut().remove(&key);
             self.secrets.delete(&key)?;
             self.db
                 .execute("DELETE FROM secret_cleanup WHERE secret_key = ?1", [&key])
@@ -295,7 +303,11 @@ impl PersistentStore {
 
         // A source whose secret is missing keeps its key, so metadata changes such
         // as a profile switch never replace the lost password with an empty one.
-        let keep_key = old_key.clone().filter(|_| source.needs_credentials);
+        // An unchanged password keeps its key too, so only a password change
+        // needs Secret Service.
+        let keep_key = old_key.clone().filter(|key| {
+            source.needs_credentials || self.known.borrow().get(key) == Some(&source.password)
+        });
         let key = match &keep_key {
             Some(key) => key.clone(),
             None => {
@@ -309,6 +321,9 @@ impl PersistentStore {
                     )
                     .map_err(|_| database_error())?;
                 self.secrets.set(&key, &source.password)?;
+                self.known
+                    .borrow_mut()
+                    .insert(key.clone(), source.password.clone());
                 key
             }
         };
@@ -386,6 +401,7 @@ impl SourceStore for PersistentStore {
             })
             .map_err(|_| database_error())?;
         let mut sources = Vec::new();
+        let mut known = HashMap::new();
         for row in rows {
             let (id, name, address, username, model, serial, selected_profile, key) =
                 row.map_err(|_| database_error())?;
@@ -393,6 +409,9 @@ impl SourceStore for PersistentStore {
             // A missing secret affects only this camera; an unreachable keyring
             // still fails the whole load so a retry can recover every password.
             let password = self.secrets.get(&key)?;
+            if let Some(password) = &password {
+                known.insert(key, password.clone());
+            }
             let needs_credentials = password.is_none();
             let password = password.unwrap_or_default();
             let mut profiles = self.db.prepare(
@@ -426,6 +445,7 @@ impl SourceStore for PersistentStore {
             });
         }
         sources.sort_by_key(|source| source.id);
+        *self.known.borrow_mut() = known;
         Ok(sources)
     }
 
@@ -480,6 +500,7 @@ mod tests {
         fail_set_after_write: bool,
         fail_delete: bool,
         fail_get: bool,
+        calls: usize,
     }
 
     #[derive(Clone, Default)]
@@ -487,7 +508,8 @@ mod tests {
 
     impl Secrets for FakeSecrets {
         fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
-            let state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap();
+            state.calls += 1;
             if state.fail_get {
                 return Err(super::secret_error());
             }
@@ -496,6 +518,7 @@ mod tests {
 
         fn set(&self, key: &str, value: &str) -> Result<(), StorageError> {
             let mut state = self.0.lock().unwrap();
+            state.calls += 1;
             state.values.insert(key.into(), value.into());
             if state.fail_set_after_write {
                 return Err(super::secret_error());
@@ -505,6 +528,7 @@ mod tests {
 
         fn delete(&self, key: &str) -> Result<(), StorageError> {
             let mut state = self.0.lock().unwrap();
+            state.calls += 1;
             if state.fail_delete {
                 return Err(super::secret_error());
             }
@@ -802,6 +826,59 @@ mod tests {
         let ids: Vec<_> = store.list().unwrap().iter().map(|c| c.id).collect();
         assert_eq!(ids, [1, 2]);
         assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
+    }
+
+    #[test]
+    fn metadata_updates_keep_the_secret_without_touching_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        store.insert(source(1, "user", "password")).unwrap();
+        let key = secret_key(&store, 1);
+
+        // A locked keyring rejects every call; a password the store just wrote
+        // still lets a rename go through.
+        let lock = |locked: bool| {
+            let mut state = secrets.0.lock().unwrap();
+            state.fail_get = locked;
+            state.fail_set_after_write = locked;
+            state.fail_delete = locked;
+            state.calls
+        };
+        let before = lock(true);
+        let mut camera = source(1, "user", "password");
+        camera.name = "Renamed".into();
+        store.update(camera).unwrap();
+        assert_eq!(lock(false), before);
+        assert_eq!(secret_key(&store, 1), key);
+        drop(store);
+
+        // After a restart, passwords read by `list` count as known too.
+        let mut store = persistent(dir.path(), &secrets);
+        let mut camera = store.list().unwrap().remove(0);
+        let before = lock(true);
+        camera.selected_profile = Some("profile".into());
+        camera.username = "other".into();
+        store.update(camera.clone()).unwrap();
+        assert_eq!(lock(false), before);
+        assert_eq!(secret_key(&store, 1), key);
+        let listed = store.list().unwrap().remove(0);
+        assert_eq!(listed.name, "Renamed");
+        assert_eq!(listed.username, "other");
+        assert_eq!(listed.selected_profile.as_deref(), Some("profile"));
+        assert_eq!(listed.password, "password");
+
+        // A changed password still needs the keyring, and rotates the key.
+        camera.password = "changed".into();
+        lock(true);
+        assert!(store.update(camera.clone()).is_err());
+        lock(false);
+        assert_eq!(secret_key(&store, 1), key);
+        store.update(camera).unwrap();
+        assert_ne!(secret_key(&store, 1), key);
+        let values = &secrets.0.lock().unwrap().values;
+        assert_eq!(values.len(), 1);
+        assert_eq!(values.values().next().unwrap(), "changed");
     }
 
     fn source(id: u64, username: &str, password: &str) -> Source {
