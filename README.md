@@ -12,7 +12,7 @@ Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, and GStreamer d
 
 ## Continuous integration
 
-Pull requests run independent checks for formatting, Clippy, workspace tests, and a Conventional Commit title (for example, `fix: handle stream disconnects`). Editing a pull request reruns only the title check; new commits run all checks. Pushes to `main` run the Rust checks. Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
+Pull requests run independent checks for formatting, Clippy and workspace tests. They also check that the title and every commit header are Conventional Commit headers of at most 72 characters (for example, `fix: handle stream disconnects`); merge commits are skipped. New commits and edits to a pull request rerun these checks. Pushes to `main` run the Rust checks. Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
 
 To run the Rust checks locally:
 
@@ -21,6 +21,20 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+## Releases
+
+Releases are automated with [release-please](https://github.com/googleapis/release-please). Each push to `main` updates a release pull request. It bumps the shared workspace version (`[workspace.package]` in `Cargo.toml`, plus `Cargo.lock`) according to the Conventional Commits since the last release, and updates `CHANGELOG.md`. Merging that pull request tags the release (for example `v0.2.0`) and publishes a GitHub release.
+
+The release workflow then builds the application on GitHub-hosted Ubuntu 24.04 runners and attaches these files to the release:
+
+- `onvif-viewer-<tag>-x86_64-unknown-linux-gnu.tar.gz`
+- `onvif-viewer-<tag>-aarch64-unknown-linux-gnu.tar.gz`
+- a `.sha256` checksum file for each archive
+
+Each archive holds the `onvif-viewer` binary and this README. The binary links dynamically to the system's GTK4, libadwaita, GStreamer, SQLite and glibc. It needs a distribution at least as new as Ubuntu 24.04 (glibc 2.39), with the runtime libraries and GStreamer plugins listed under [Requirements](#requirements) and a Secret Service keyring. To rebuild the binaries of an existing release, run the **Release** workflow manually with its tag.
+
+Release pull requests opened with the default `GITHUB_TOKEN` don't trigger other workflows, so their checks don't run. To have them run, add a `RELEASE_PLEASE_TOKEN` repository secret: a fine-grained personal access token or GitHub App token with contents and pull-requests write access. Without that secret, the repository's Actions settings must allow GitHub Actions to create pull requests.
 
 ## Run
 
