@@ -20,7 +20,10 @@ use gstreamer_webrtc as webrtc;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SDP: usize = 256 * 1024;
-const VIDEO_TRANSCODE: &str = "decodebin ! videoconvert ! videoscale ! videorate ! video/x-raw,format=I420,width=(int)[16,1280],height=(int)[16,720],framerate=(fraction)[0/1,30/1] ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=60 bitrate=2000 ! video/x-h264,profile=constrained-baseline ! h264parse name=web_output config-interval=-1";
+// videorate must not fill long input gaps: when the transcoder valve reopens
+// after idling, it would otherwise duplicate the stale last frame for the
+// whole idle period and flood x264enc. Gaps above one second are skipped.
+const VIDEO_TRANSCODE: &str = "decodebin ! videoconvert ! videoscale ! videorate max-duplication-time=1000000000 ! video/x-raw,format=I420,width=(int)[16,1280],height=(int)[16,720],framerate=(fraction)[0/1,30/1] ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=60 bitrate=2000 ! video/x-h264,profile=constrained-baseline ! h264parse name=web_output config-interval=-1";
 const AUDIO_TRANSCODE: &str =
     "decodebin ! audioconvert ! audioresample ! opusenc name=web_output bitrate=64000";
 
@@ -1004,6 +1007,62 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn reopening_the_transcoder_after_a_long_close_does_not_flood_duplicates() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=5 ! h264parse name=camera fakesink name=output sync=false")
+            .unwrap().downcast::<gst::Pipeline>().unwrap();
+        let transcode = media_decoder_bin(
+            "queue",
+            &format!(
+                "valve name=web_valve drop=false drop-mode=forward-sticky-events ! {VIDEO_TRANSCODE}"
+            ),
+        )
+        .unwrap();
+        let valve = transcode.by_name("web_valve").unwrap();
+        let rate = transcode
+            .iterate_elements()
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|element| element.factory().is_some_and(|f| f.name() == "videorate"))
+            .unwrap();
+        pipeline.add(&transcode).unwrap();
+        let camera = pipeline.by_name("camera").unwrap();
+        let output = pipeline.by_name("output").unwrap();
+        gst::Element::link_many([&camera, transcode.upcast_ref(), &output]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let bus = pipeline.bus().unwrap();
+        let wait_for_frames = |minimum: u64| {
+            let deadline = Instant::now() + TIMEOUT;
+            while rate.property::<u64>("out") < minimum {
+                if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                    panic!("transcoder failed: {message:?}");
+                }
+                assert!(Instant::now() < deadline, "transcoder produced no frames");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for_frames(10);
+
+        // Close for several times the duplication limit, as when the last
+        // transcoding viewer leaves while a passthrough viewer stays.
+        valve.set_property("drop", true);
+        std::thread::sleep(Duration::from_secs(4));
+        let duplicates = rate.property::<u64>("duplicate");
+        let frames = rate.property::<u64>("out");
+        valve.set_property("drop", false);
+        wait_for_frames(frames + 25);
+
+        let flooded = rate.property::<u64>("duplicate") - duplicates;
+        pipeline.set_state(gst::State::Null).unwrap();
+        // At 25 fps, one second of gap filling is 25 frames.
+        assert!(
+            flooded <= 30,
+            "reopening the transcoder produced {flooded} duplicate frames"
+        );
+    }
+
     #[test]
     fn passthrough_requires_compatible_camera_and_browser_caps() {
         gst::init().unwrap();
