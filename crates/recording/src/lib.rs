@@ -120,10 +120,45 @@ fn record(
 ) -> Result<(), String> {
     let result = drive(pipeline, gate, commands, events);
     let _ = pipeline.set_state(gst::State::Null);
-    if result.is_err() {
-        remove_if_empty(destination);
+    result.map_err(|failure| {
+        // Only now is it known whether the file was kept.
+        let removed = remove_if_empty(destination);
+        match (failure.partial, removed) {
+            (true, false) => format!(
+                "{} The part recorded before the error was saved.",
+                failure.message
+            ),
+            (true, true) => format!(
+                "{} Nothing usable was recorded before the error, so the file was removed.",
+                failure.message
+            ),
+            (false, _) => failure.message,
+        }
+    })
+}
+
+/// Why a recording ended without finalizing normally.
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    /// The muxer was finished after a camera error, so the file may hold
+    /// the part recorded before it.
+    partial: bool,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            partial: false,
+        }
     }
-    result
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
 }
 
 fn drive(
@@ -131,7 +166,7 @@ fn drive(
     gate: &TrackGate,
     commands: Receiver<Command>,
     events: &Sender<Event>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let bus = pipeline
         .bus()
         .ok_or_else(|| "Could not monitor the recording pipeline.".to_owned())?;
@@ -142,7 +177,7 @@ fn drive(
         .by_name("sink")
         .ok_or_else(|| "Could not configure the recording destination.".to_owned())?;
     if pipeline.set_state(gst::State::Playing).is_err() {
-        return Err(start_error(&bus));
+        return Err(start_error(&bus).into());
     }
 
     let mut announced = false;
@@ -182,9 +217,9 @@ fn drive(
                 muxer_finished = true;
             }
             if since.elapsed() > STOP_TIMEOUT {
-                return Err(
-                    failure.unwrap_or_else(|| "Timed out while finalizing the recording.".into())
-                );
+                return Err(failure
+                    .unwrap_or_else(|| "Timed out while finalizing the recording.".into())
+                    .into());
             }
         }
         gate.open_if_settled(Instant::now());
@@ -202,7 +237,7 @@ fn drive(
                     // The camera side often reports several errors as it
                     // shuts down; only the first one is kept.
                     if !announced || from_muxer_or_file {
-                        return Err(failure.unwrap_or(message));
+                        return Err(failure.unwrap_or(message).into());
                     }
                     if failure.is_none() {
                         gate.open();
@@ -216,9 +251,10 @@ fn drive(
                 }
                 gst::MessageView::Eos(..) => {
                     return match failure {
-                        Some(message) => Err(format!(
-                            "{message} The part recorded before the error was saved."
-                        )),
+                        Some(message) => Err(Failure {
+                            message,
+                            partial: true,
+                        }),
                         None => Ok(()),
                     };
                 }
@@ -252,13 +288,11 @@ fn finish_muxer(mux: &gst::Element) {
 }
 
 /// Removes a recording that holds no usable media, such as the empty file a
-/// camera that could not be reached leaves behind.
-fn remove_if_empty(path: &Path) {
-    if std::fs::symlink_metadata(path)
+/// camera that could not be reached leaves behind. Returns whether it did.
+fn remove_if_empty(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() < MIN_RECORDING_BYTES)
-    {
-        let _ = std::fs::remove_file(path);
-    }
+        && std::fs::remove_file(path).is_ok()
 }
 
 /// Describes why the pipeline could not start, quoting the element's own
@@ -684,20 +718,18 @@ mod tests {
             .any(|window| window == CUES)
     }
 
-    #[test]
-    fn camera_error_mid_recording_keeps_a_finalized_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("clip.mkv");
-        let (pipeline, gate) = test_pipeline(&path, Duration::from_millis(200));
-        let camera = add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
-        let (_commands, events, worker) = spawn_worker(pipeline, gate, &path);
+    /// Records from `camera` for `duration`, then fails it the way rtspsrc
+    /// does when it loses its connection: with errors from the camera side
+    /// that never pass end-of-stream on to the muxer. Returns the failure.
+    fn fail_camera_mid_recording(path: &Path, camera: &str, duration: Duration) -> String {
+        let (pipeline, gate) = test_pipeline(path, Duration::from_millis(200));
+        let camera = add_track(&pipeline, &gate, camera, H264_BRANCH);
+        let (_commands, events, worker) = spawn_worker(pipeline, gate, path);
         assert_eq!(
             events.recv_timeout(Duration::from_secs(10)),
             Ok(Event::Started)
         );
-        thread::sleep(Duration::from_secs(1));
-        // Like rtspsrc losing its connection: an error from the camera side
-        // that never passes end-of-stream on to the muxer.
+        thread::sleep(duration);
         gst::element_error!(
             camera,
             gst::ResourceError::Read,
@@ -711,19 +743,47 @@ mod tests {
         let started = Instant::now();
         let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
         worker.join().unwrap();
-        let Event::Failed(message) = event else {
-            panic!("expected a failure, got {event:?}");
-        };
-        assert!(
-            message.contains("Could not read from the camera.") && message.contains("saved"),
-            "{message}"
-        );
         assert!(
             started.elapsed() < EOS_FALLBACK,
             "the muxer was not finished as soon as the camera failed"
         );
+        let Event::Failed(message) = event else {
+            panic!("expected a failure, got {event:?}");
+        };
+        assert!(
+            message.starts_with("Recording failed: Could not read from the camera."),
+            "{message}"
+        );
+        message
+    }
+
+    #[test]
+    fn camera_error_mid_recording_keeps_a_finalized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let message = fail_camera_mid_recording(&path, LIVE_H264_CAMERA, Duration::from_secs(1));
+        assert!(
+            message.ends_with("The part recorded before the error was saved."),
+            "{message}"
+        );
         assert!(has_seek_index(&path), "the recording was not finalized");
         assert_eq!(played_tracks(&path), ["video_0"]);
+    }
+
+    #[test]
+    fn camera_error_mid_recording_reports_a_removed_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        // A tiny black picture encodes to far less than MIN_RECORDING_BYTES.
+        let camera = "videotestsrc is-live=true pattern=black ! video/x-raw,width=16,height=16,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! rtph264pay";
+        let message = fail_camera_mid_recording(&path, camera, Duration::from_millis(100));
+        assert!(
+            message.ends_with(
+                "Nothing usable was recorded before the error, so the file was removed."
+            ),
+            "{message}"
+        );
+        assert!(!path.exists(), "the fragment was left behind");
     }
 
     #[test]
