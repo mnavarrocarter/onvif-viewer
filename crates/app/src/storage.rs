@@ -272,7 +272,7 @@ impl PersistentStore {
     }
 
     // Queued secrets are never read again, so deleting them is best-effort: a
-    // locked keyring must not stop the library from loading. Keys that cannot
+    // locked keyring must not stop the library from loading or saving. Keys that cannot
     // be deleted stay queued and are retried later. Cleanup stops at the first
     // failure so a locked keyring is asked only once.
     fn cleanup(&self) {
@@ -284,13 +284,6 @@ impl PersistentStore {
                 break;
             }
         }
-    }
-
-    fn cleanup_all(&self) -> Result<(), StorageError> {
-        for key in self.queued_secrets()? {
-            self.retire(&key)?;
-        }
-        Ok(())
     }
 
     fn validate_address(address: &str) -> Result<(), StorageError> {
@@ -322,7 +315,7 @@ impl PersistentStore {
     fn save(&mut self, source: Source, update: bool) -> Result<(), StorageError> {
         Self::validate_address(&source.address)?;
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup_all()?;
+        self.cleanup();
         let id = source.id.to_string();
         let old_key: Option<String> = self
             .db
@@ -407,17 +400,22 @@ impl PersistentStore {
         }
         tx.execute("DELETE FROM secret_cleanup WHERE secret_key=?1", [&key])
             .map_err(|_| database_error())?;
-        if let Some(old_key) = old_key.filter(|_| keep_key.is_none()) {
+        let retired = old_key.filter(|_| keep_key.is_none());
+        if let Some(old_key) = &retired {
             tx.execute(
                 "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
-                [&old_key],
+                [old_key],
             )
             .map_err(|_| database_error())?;
         }
         tx.commit().map_err(|_| database_error())?;
-        self.cleanup_all().map_err(|_| error(
-            "Camera was saved, but an old password could not be removed. Unlock GNOME Keyring and reopen the library"
-        ))?;
+        // Only the secret this save replaced is reported. Older queued secrets
+        // were retried quietly above, so they never fail an unrelated change.
+        if let Some(old_key) = retired {
+            self.retire(&old_key).map_err(|_| error(
+                "Camera was saved, but an old password could not be removed. Unlock GNOME Keyring and reopen the library"
+            ))?;
+        }
         Ok(())
     }
 }
@@ -502,7 +500,7 @@ impl SourceStore for PersistentStore {
 
     fn remove(&mut self, id: u64) -> Result<(), StorageError> {
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup_all()?;
+        self.cleanup();
         let tx = self.db.transaction().map_err(|_| database_error())?;
         let id = id.to_string();
         let key: Option<String> = tx
@@ -511,19 +509,18 @@ impl SourceStore for PersistentStore {
             })
             .optional()
             .map_err(|_| database_error())?;
-        if let Some(key) = key {
-            tx.execute(
-                "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
-                [&key],
-            )
-            .map_err(|_| database_error())?;
+        if let Some(key) = &key {
+            tx.execute("INSERT INTO secret_cleanup (secret_key) VALUES (?1)", [key])
+                .map_err(|_| database_error())?;
             tx.execute("DELETE FROM sources WHERE id=?1", [&id])
                 .map_err(|_| database_error())?;
         }
         tx.commit().map_err(|_| database_error())?;
-        self.cleanup_all().map_err(|_| error(
-            "Camera was removed, but its password could not be removed. Unlock GNOME Keyring and reopen the library"
-        ))?;
+        if let Some(key) = key {
+            self.retire(&key).map_err(|_| error(
+                "Camera was removed, but its password could not be removed. Unlock GNOME Keyring and reopen the library"
+            ))?;
+        }
         Ok(())
     }
 }
@@ -750,6 +747,52 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         assert!(store.queued_secrets().unwrap().is_empty());
         assert_eq!(secrets.0.lock().unwrap().values.len(), 1);
+    }
+
+    #[test]
+    fn pending_cleanup_does_not_block_saving_while_the_keyring_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        store.insert(source(1, "user", "password")).unwrap();
+        store.insert(source(2, "user", "other")).unwrap();
+        let lock = |locked: bool| {
+            let mut state = secrets.0.lock().unwrap();
+            state.fail_get = locked;
+            state.fail_set_after_write = locked;
+            state.fail_delete = locked;
+        };
+
+        // Removing a camera while the keyring is locked commits, reports the
+        // password left behind, and queues it.
+        lock(true);
+        let message = store.remove(2).err().unwrap().to_string();
+        assert!(message.contains("was removed"));
+        assert_eq!(store.queued_secrets().unwrap().len(), 1);
+
+        // A metadata-only change still saves while that secret is queued.
+        let mut camera = source(1, "user", "password");
+        camera.name = "Renamed".into();
+        store.update(camera.clone()).unwrap();
+        assert_eq!(store.queued_secrets().unwrap().len(), 1);
+
+        // A password change needs the keyring, but fails on that, not on the queue.
+        camera.password = "changed".into();
+        let message = store.update(camera.clone()).err().unwrap().to_string();
+        assert!(message.contains("Unlock GNOME Keyring"));
+        assert!(!message.contains("was saved"));
+
+        // Once the keyring unlocks, the next save deletes every queued secret.
+        lock(false);
+        store.update(camera).unwrap();
+        assert!(store.queued_secrets().unwrap().is_empty());
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(cameras[0].name, "Renamed");
+        assert_eq!(cameras[0].password, "changed");
+        let values = &secrets.0.lock().unwrap().values;
+        assert_eq!(values.len(), 1);
+        assert_eq!(values.values().next().unwrap(), "changed");
     }
 
     #[test]
