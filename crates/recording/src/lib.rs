@@ -676,7 +676,12 @@ mod tests {
             .connect_pad_added(move |_, pad| {
                 found.lock().unwrap().push(pad.name().to_string());
                 let decoder = weak_decoder.upgrade().unwrap();
-                let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+                // The demuxer feeds every track from one thread, so a sink
+                // that blocked it to preroll would starve the other tracks'.
+                let sink = gst::ElementFactory::make("fakesink")
+                    .property("async", false)
+                    .build()
+                    .unwrap();
                 decoder.add(&sink).unwrap();
                 sink.sync_state_with_parent().unwrap();
                 pad.link(&sink.static_pad("sink").unwrap()).unwrap();
