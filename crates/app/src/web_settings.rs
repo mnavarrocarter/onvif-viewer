@@ -212,7 +212,7 @@ pub fn open(
             username: ui.username.text().to_string(),
             password: ui.password.text().to_string(),
         };
-        if let Err(error) = web_config::validate(&config) {
+        if let Err(error) = web_config::validate_new(&config) {
             ui.message(&error.to_string());
             return;
         }

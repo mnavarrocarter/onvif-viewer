@@ -1,8 +1,8 @@
 //! HTTP and signaling run off the GTK thread. Camera data is copied at refresh.
 use crate::{storage::Source, web_config::Config, web_ptz::PtzLeases, web_security};
 use axum::{
-    Json, Router,
-    extract::{Path, Request, State},
+    Extension, Json, Router,
+    extract::{ConnectInfo, Path, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::HashMap,
-    net::TcpListener,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -58,6 +58,7 @@ struct App {
     sessions: Mutex<HashMap<String, Session>>,
     ptz: Arc<PtzLeases>,
     ptz_support: PtzSupportCache,
+    logins: web_security::LoginThrottle,
 }
 
 /// Bounds on what clients can hold open, so idle or slow connections cannot exhaust
@@ -122,6 +123,7 @@ fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server
         sessions: Mutex::new(HashMap::new()),
         ptz: Arc::new(PtzLeases::default()),
         ptz_support: PtzSupportCache::default(),
+        logins: web_security::LoginThrottle::default(),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -212,9 +214,9 @@ async fn serve(
             permit = slots.clone().acquire_owned() => permit.expect("the semaphore is never closed"),
             _ = &mut stopped => break,
         };
-        let stream = tokio::select! {
+        let (stream, remote) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(accepted) => accepted,
                 Err(_) => {
                     // For example EMFILE: back off rather than spin.
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -223,10 +225,10 @@ async fn serve(
             },
             _ = &mut stopped => break,
         };
-        let connection = graceful.watch(http.serve_connection(
-            TokioIo::new(stream),
-            TowerToHyperService::new(router.clone()),
-        ));
+        // The client's address is used to throttle its failed logins.
+        let router = router.clone().layer(Extension(ConnectInfo(remote)));
+        let connection = graceful
+            .watch(http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(router)));
         connections.spawn(async move {
             let _ = connection.await;
             drop(permit);
@@ -252,7 +254,27 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
+    let client = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip());
+    // A request without credentials is how a browser asks for the login prompt, so
+    // only attempts that supply credentials count, and only they are throttled.
+    if auth.is_some()
+        && let Some(wait) = app.logins.retry_after(client, Instant::now())
+    {
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, seconds.to_string())],
+            format!("Too many failed sign-in attempts. Try again in {seconds} s."),
+        )
+            .into_response();
+    }
     if !web_security::authenticate(auth, &app.config.username, &app.config.password) {
+        if auth.is_some() {
+            app.logins.failed(client, Instant::now());
+        }
         return (
             StatusCode::UNAUTHORIZED,
             [(
@@ -263,6 +285,7 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
         )
             .into_response();
     }
+    app.logins.succeeded(client);
     if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
         let origin = req
             .headers()
@@ -865,6 +888,33 @@ mod tests {
         stopping.join().unwrap();
         // The listener is closed once the server has stopped.
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn repeated_failed_logins_are_throttled() {
+        let (server, port) = test_server(LIMITS);
+        // user:wrong
+        let wrong = format!(
+            "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjp3cm9uZw==\r\nConnection: close\r\n\r\n"
+        );
+        let anonymous =
+            format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        // Requests without credentials do not count.
+        for _ in 0..10 {
+            assert!(request(port, anonymous.clone()).starts_with("HTTP/1.1 401"));
+        }
+        for _ in 0..5 {
+            assert!(request(port, wrong.clone()).starts_with("HTTP/1.1 401"));
+        }
+        // Even the right password is refused until the delay has passed.
+        let refused = request(port, authorized_get(port));
+        assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+        assert!(refused.contains("retry-after: 1\r\n"), "{refused}");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(request(port, authorized_get(port)).starts_with("HTTP/1.1 200"));
+        // A successful login clears the failures.
+        assert!(request(port, wrong).starts_with("HTTP/1.1 401"));
+        drop(server);
     }
 
     #[test]

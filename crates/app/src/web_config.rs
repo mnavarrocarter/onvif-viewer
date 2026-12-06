@@ -137,10 +137,24 @@ pub fn validate(config: &Config) -> Result<(), Error> {
     Ok(())
 }
 
+/// The shortest password accepted when saving settings that enable the viewer.
+pub const MIN_PASSWORD_CHARS: usize = 8;
+
+/// `validate`, plus the rules for settings being saved: an enabled viewer needs a
+/// password of at least `MIN_PASSWORD_CHARS` characters. Settings saved by older
+/// versions are only checked with `validate`, so they keep loading and running.
+pub fn validate_new(config: &Config) -> Result<(), Error> {
+    validate(config)?;
+    if config.enabled && config.password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(error("Use a password of at least 8 characters."));
+    }
+    Ok(())
+}
+
 /// Persist settings atomically with respect to other users of this API.
 /// Old secrets are queued for cleanup so a failed keyring deletion is retried.
 pub fn save(config: &Config) -> Result<(), Error> {
-    validate(config)?;
+    validate_new(config)?;
     with_store(|db| {
         let old: Option<String> = db
             .query_row("SELECT secret_key FROM settings WHERE id=1", [], |row| {
@@ -195,4 +209,32 @@ pub fn save(config: &Config) -> Result<(), Error> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(enabled: bool, password: &str) -> Config {
+        Config {
+            enabled,
+            port: 8080,
+            username: "user".into(),
+            password: password.into(),
+        }
+    }
+
+    #[test]
+    fn new_settings_need_a_long_enough_password_when_enabled() {
+        assert!(validate_new(&config(true, "1234567")).is_err());
+        assert!(validate_new(&config(true, "12345678")).is_ok());
+        // Characters, not bytes, are counted.
+        assert!(validate_new(&config(true, "ñññññññ")).is_err());
+        // A disabled viewer can keep, or clear, a short password.
+        assert!(validate_new(&config(false, "short")).is_ok());
+        assert!(validate_new(&config(false, "")).is_ok());
+        assert!(validate_new(&config(true, "")).is_err());
+        // Settings saved before the rule existed still load and run.
+        assert!(validate(&config(true, "short")).is_ok());
+    }
 }
