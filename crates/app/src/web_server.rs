@@ -51,7 +51,7 @@ struct App {
     capacity: Arc<Semaphore>,
     versions: std::sync::Mutex<HashMap<u64, (Source, uuid::Uuid)>>,
     sessions: Mutex<HashMap<String, Session>>,
-    ptz: PtzLeases,
+    ptz: Arc<PtzLeases>,
 }
 
 pub struct Server {
@@ -91,7 +91,7 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
         capacity: Arc::new(Semaphore::new(16)),
         versions: std::sync::Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()),
-        ptz: PtzLeases::default(),
+        ptz: Arc::new(PtzLeases::default()),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -144,9 +144,12 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
                     }
                 });
                 tokio::select! { _ = axum::serve(listener, router) => {}, _ = stopped => {} }
-                let ids: Vec<String> = app.sessions.lock().await.keys().cloned().collect();
-                for id in ids {
-                    remove_session(&app, &id).await;
+                // Unlike `remove_session`, wait here: the runtime and any background
+                // tasks end with this function.
+                let sessions: Vec<_> = app.sessions.lock().await.drain().collect();
+                for (id, session) in sessions {
+                    app.ptz.stop_session(&id).await;
+                    let _ = drop_blocking(session).await;
                 }
             });
         })
@@ -349,12 +352,18 @@ async fn open_session(State(app): State<Arc<App>>, Json(body): Json<Open>) -> Re
 fn drop_blocking<T: Send + 'static>(value: T) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || drop(value))
 }
+/// Removes a session and releases its resources in the background, so a slow camera
+/// or media pipeline cannot hold up the caller (the cleanup loop or a DELETE request).
 async fn remove_session(app: &App, id: &str) {
-    let session = app.sessions.lock().await.remove(id);
-    app.ptz.stop_session(id).await;
-    if let Some(session) = session {
-        let _ = drop_blocking(session).await;
-    }
+    let Some(session) = app.sessions.lock().await.remove(id) else {
+        return;
+    };
+    let ptz = app.ptz.clone();
+    let id = id.to_owned();
+    // Stopping waits for the camera's pan/tilt slot, which a command to a slow camera
+    // can hold for as long as the ONVIF request timeout.
+    tokio::spawn(async move { ptz.stop_session(&id).await });
+    drop_blocking(session);
 }
 async fn close_session(State(app): State<Arc<App>>, Path(id): Path<String>) -> StatusCode {
     remove_session(&app, &id).await;
