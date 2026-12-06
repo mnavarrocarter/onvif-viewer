@@ -1,4 +1,5 @@
 mod add_camera;
+mod capture;
 mod feed;
 mod finalize;
 mod grid_layout;
@@ -10,6 +11,7 @@ mod ptz_lease;
 mod reconnect;
 mod settings;
 mod storage;
+mod stream;
 mod timer;
 #[cfg(feature = "lan-viewer")]
 mod web_config;

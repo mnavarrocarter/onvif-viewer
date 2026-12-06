@@ -41,7 +41,7 @@ pub(crate) fn grid_layout(width: i32, height: i32, count: usize, min_ratio: f64)
 }
 
 pub(crate) fn source_ratio(source: &Source) -> f32 {
-    crate::grid_playback::lowest_resolution_profile(&source.profiles)
+    crate::stream::lowest_resolution_profile(&source.profiles)
         .and_then(|profile| profile.width.zip(profile.height))
         .filter(|(width, height)| *width > 0 && *height > 0)
         .map_or(16.0 / 9.0, |(width, height)| {

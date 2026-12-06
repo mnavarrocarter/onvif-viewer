@@ -18,7 +18,7 @@ use crate::library_store::{
 use crate::storage::Source;
 #[cfg(feature = "lan-viewer")]
 use crate::web_controller;
-use crate::{feed, grid_playback, ptz, settings, timer};
+use crate::{feed, grid_playback, ptz, settings, stream, timer};
 
 fn same_source(a: &Source, b: &Source) -> bool {
     a.id == b.id
@@ -288,7 +288,7 @@ impl Library {
                 if !same_source(&tile.source.borrow(), &source) {
                     tile.ptz.configure(
                         source.clone(),
-                        grid_playback::lowest_resolution_profile(&source.profiles)
+                        stream::lowest_resolution_profile(&source.profiles)
                             .map(|profile| profile.token.clone()),
                     );
                     tile.playback.update_source(source.clone());
@@ -325,7 +325,7 @@ impl Library {
         let weak = Rc::downgrade(self);
         let ptz = ptz::PtzControl::new(
             source.clone(),
-            grid_playback::lowest_resolution_profile(&source.profiles)
+            stream::lowest_resolution_profile(&source.profiles)
                 .map(|profile| profile.token.clone()),
             move |error| {
                 if let Some(library) = weak.upgrade() {

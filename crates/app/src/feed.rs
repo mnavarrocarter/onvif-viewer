@@ -1,40 +1,24 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use adw::{glib, gtk};
 use gst::prelude::*;
 use gstreamer as gst;
-use tokio::sync::watch;
 
+use crate::capture::Capture;
 use crate::ptz::PtzControl;
 use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
+use crate::stream::{self, Connecting, Connection, PlayerOptions, ProfileChoice};
 
-// Keep the RTSP jitter buffer bounded without forcing sinks to run unsynchronized.
-const RTSP_LATENCY_MS: u32 = 500;
 const DROP_INDICATOR_DURATION: Duration = Duration::from_secs(5);
-
-enum Response {
-    Stream { uri: String, profile: String },
-    Failed(String),
-}
 
 #[derive(Default)]
 struct State {
-    cancel: Option<watch::Sender<bool>>,
-    responses: Option<Receiver<Response>>,
-    snapshot_response: Option<Receiver<Result<Vec<u8>, &'static str>>>,
-    snapshot_dialog: Option<gtk::FileChooserNative>,
-    snapshot_save: Option<gtk::gio::Cancellable>,
-    snapshot_generation: u64,
-    recording: Option<recording::Recording>,
-    recording_dialog: Option<gtk::FileChooserNative>,
-    recording_starting: bool,
-    recording_stopping: bool,
-    stream_uri: Option<String>,
+    /// The camera connection being made.
+    connecting: Option<Connecting>,
     closed: bool,
     player: Option<gst::Element>,
     last_drop: Option<Instant>,
@@ -52,8 +36,7 @@ struct Ui {
     drop_indicator: gtk::Label,
     picture: gtk::Picture,
     window: glib::WeakRef<adw::Window>,
-    snapshot_button: gtk::Button,
-    record_button: gtk::Button,
+    capture: Rc<Capture>,
     ptz: Rc<PtzControl>,
     mute: gtk::ToggleButton,
     volume: gtk::Scale,
@@ -72,108 +55,17 @@ fn stop_player(state: &mut State) {
     if let Some(player) = state.player.take() {
         state.last_drop = None;
         state.dropped_packets = 0;
-        std::thread::spawn(move || {
-            let _ = player.set_state(gst::State::Null);
-        });
+        stream::stop_player(player);
     }
-}
-
-pub(crate) fn capture_frame(player: &gst::Element) -> Result<Vec<u8>, &'static str> {
-    let caps = gst::Caps::builder("image/jpeg").build();
-    let sample = player
-        .emit_by_name::<Option<gst::Sample>>("convert-sample", &[&caps])
-        .ok_or("No video frame is available, or the GStreamer JPEG encoder is missing.")?;
-    let buffer = sample
-        .buffer()
-        .ok_or("The captured video frame is empty.")?;
-    let map = buffer
-        .map_readable()
-        .map_err(|_| "Could not read the captured video frame.")?;
-    Ok(map.as_slice().to_vec())
-}
-
-fn suggested_filename(name: &str, kind: &str, extension: &str, timestamp: &str) -> String {
-    let stem: String = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!(
-        "{}-{kind}-{timestamp}.{extension}",
-        if stem.is_empty() { "camera" } else { &stem }
-    )
-}
-
-pub(crate) fn timestamped_filename(name: &str, kind: &str, extension: &str) -> String {
-    let timestamp = chrono::Local::now()
-        .format("%Y-%m-%d_%H-%M-%S%.3f")
-        .to_string();
-    suggested_filename(name, kind, extension, &timestamp)
 }
 
 impl Ui {
-    fn recording_error(&self, message: &str) {
-        if let Some(window) = self.window.upgrade() {
-            let dialog = adw::MessageDialog::new(
-                Some(&window),
-                Some("Could not record camera feed"),
-                Some(message),
-            );
-            dialog.add_response("close", "Close");
-            dialog.present();
-        }
-    }
-
-    fn update_record_button(&self) {
-        let state = self.state.borrow();
-        let (icon, label, sensitive) = if state.recording_starting {
-            ("media-record-symbolic", "Starting recording", false)
-        } else if state.recording_stopping {
-            ("media-record-symbolic", "Saving recording", false)
-        } else if state.recording.is_some() {
-            ("media-playback-stop-symbolic", "Stop recording", true)
-        } else {
-            (
-                "media-record-symbolic",
-                "Record clip",
-                state.stream_uri.is_some() && !state.closed,
-            )
-        };
-        self.record_button.set_icon_name(icon);
-        self.record_button.set_tooltip_text(Some(label));
-        self.record_button.set_sensitive(sensitive);
-        if state.recording.is_some() {
-            self.record_button.add_css_class("recording");
-        } else {
-            self.record_button.remove_css_class("recording");
-        }
-    }
-
     fn update_profiles(&self) {
         while let Some(child) = self.choices.first_child() {
             self.choices.remove(&child);
         }
         let source = self.source.borrow();
-        let selected = source
-            .selected_profile
-            .as_deref()
-            .and_then(|token| {
-                source
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.token == token)
-            })
-            .or_else(|| {
-                source.profiles.iter().find(|profile| {
-                    profile.codec.is_some() || profile.width.is_some() || profile.height.is_some()
-                })
-            })
-            .or_else(|| source.profiles.first());
+        let selected = stream::window_profile(&source.profiles, source.selected_profile.as_deref());
         for profile in &source.profiles {
             let is_selected = selected.is_some_and(|selected| selected.token == profile.token);
             let label = format!(
@@ -202,247 +94,19 @@ impl Ui {
         }
     }
 
-    fn start_recording(&self, destination: std::path::PathBuf) {
-        if let Err(error) = recording::validate_destination(&destination) {
-            self.recording_error(&error);
-            return;
-        }
-        let uri = {
-            let state = self.state.borrow();
-            if state.closed || state.recording.is_some() {
-                return;
-            }
-            let Some(uri) = state.stream_uri.clone() else {
-                return;
-            };
-            uri
-        };
-        let source = self.source.borrow();
-        let request = recording::Request {
-            uri,
-            username: source.username.clone(),
-            password: source.password.clone(),
-            destination,
-        };
-        drop(source);
-        match recording::Recording::start(request) {
-            Ok(recorder) => {
-                let mut state = self.state.borrow_mut();
-                state.recording = Some(recorder);
-                state.recording_starting = true;
-                drop(state);
-                self.update_record_button();
-            }
-            Err(error) => self.recording_error(&error),
-        }
-    }
-
-    fn choose_recording_destination(self: &Rc<Self>) {
-        if self.state.borrow().recording.is_some() {
-            self.stop_recording();
-            return;
-        }
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
-        let dialog = gtk::FileChooserNative::new(
-            Some("Save Recording"),
-            Some(&window),
-            gtk::FileChooserAction::Save,
-            Some("Start Recording"),
-            Some("Cancel"),
-        );
-        dialog.set_modal(true);
-        dialog.set_current_name(&timestamped_filename(
-            &self.source.borrow().name,
-            "recording",
-            "mkv",
-        ));
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(move |dialog, response| {
-            let Some(ui) = weak.upgrade() else { return };
-            ui.state.borrow_mut().recording_dialog = None;
-            if response == gtk::ResponseType::Accept {
-                if let Some(path) = dialog.file().and_then(|file| file.path()) {
-                    ui.start_recording(path);
-                } else {
-                    ui.recording_error("No local recording location was selected.");
-                }
-            }
-            ui.update_record_button();
-        });
-        self.state.borrow_mut().recording_dialog = Some(dialog.clone());
-        self.record_button.set_sensitive(false);
-        dialog.show();
-    }
-
-    fn stop_recording(&self) {
-        let mut state = self.state.borrow_mut();
-        if let Some(recorder) = &state.recording {
-            recorder.stop();
-            state.recording_stopping = true;
-        }
-        drop(state);
-        self.update_record_button();
-    }
-
-    fn cancel_snapshot(&self) {
-        let (dialog, save) = {
-            let mut state = self.state.borrow_mut();
-            state.snapshot_generation = state.snapshot_generation.wrapping_add(1);
-            state.snapshot_response = None;
-            (state.snapshot_dialog.take(), state.snapshot_save.take())
-        };
-        if let Some(dialog) = dialog {
-            dialog.hide();
-        }
-        if let Some(save) = save {
-            save.cancel();
-        }
-        self.snapshot_button.set_sensitive(false);
-    }
-
-    fn snapshot_error(&self, title: &str, message: &str) {
-        if let Some(window) = self.window.upgrade() {
-            let dialog = adw::MessageDialog::new(Some(&window), Some(title), Some(message));
-            dialog.add_response("close", "Close");
-            dialog.present();
-        }
-    }
-
-    fn update_snapshot_button(&self) {
-        let state = self.state.borrow();
-        self.snapshot_button.set_sensitive(
-            !state.closed
-                && state.player.is_some()
-                && state.snapshot_response.is_none()
-                && state.snapshot_dialog.is_none()
-                && state.snapshot_save.is_none(),
-        );
-    }
-
-    fn capture(self: &Rc<Self>) {
-        let player = {
-            let state = self.state.borrow();
-            if state.closed
-                || state.snapshot_response.is_some()
-                || state.snapshot_dialog.is_some()
-                || state.snapshot_save.is_some()
-            {
-                return;
-            }
-            let Some(player) = state.player.clone() else {
-                return;
-            };
-            player
-        };
-        let (response_tx, response_rx) = mpsc::channel();
-        if std::thread::Builder::new()
-            .name("snapshot-encoder".into())
-            .spawn(move || {
-                let _ = response_tx.send(capture_frame(&player));
-            })
-            .is_err()
-        {
-            self.snapshot_error(
-                "Could not capture snapshot",
-                "Could not start the snapshot worker.",
-            );
-            return;
-        }
-        self.state.borrow_mut().snapshot_response = Some(response_rx);
-        self.update_snapshot_button();
-    }
-
-    fn save_snapshot(self: &Rc<Self>, bytes: Vec<u8>) {
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
-        let dialog = gtk::FileChooserNative::new(
-            Some("Save Snapshot"),
-            Some(&window),
-            gtk::FileChooserAction::Save,
-            Some("Save"),
-            Some("Cancel"),
-        );
-        dialog.set_modal(true);
-        dialog.set_current_name(&timestamped_filename(
-            &self.source.borrow().name,
-            "snapshot",
-            "jpg",
-        ));
-        let generation = self.state.borrow().snapshot_generation;
-        let bytes = RefCell::new(Some(bytes));
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(move |dialog, response| {
-            let Some(ui) = weak.upgrade() else { return };
-            {
-                let mut state = ui.state.borrow_mut();
-                if state.closed || state.snapshot_generation != generation {
-                    return;
-                }
-                state.snapshot_dialog = None;
-            }
-            if response == gtk::ResponseType::Accept {
-                if let (Some(file), Some(bytes)) = (dialog.file(), bytes.borrow_mut().take()) {
-                    let cancel = gtk::gio::Cancellable::new();
-                    ui.state.borrow_mut().snapshot_save = Some(cancel.clone());
-                    let weak = Rc::downgrade(&ui);
-                    file.replace_contents_async(
-                        bytes,
-                        None,
-                        false,
-                        gtk::gio::FileCreateFlags::NONE,
-                        Some(&cancel),
-                        move |result| {
-                            let Some(ui) = weak.upgrade() else { return };
-                            {
-                                let mut state = ui.state.borrow_mut();
-                                if state.closed || state.snapshot_generation != generation {
-                                    return;
-                                }
-                                state.snapshot_save = None;
-                            }
-                            ui.update_snapshot_button();
-                            if let Err((_, error)) = result {
-                                ui.snapshot_error("Could not save snapshot", &error.to_string());
-                            }
-                        },
-                    );
-                    return;
-                }
-                ui.snapshot_error("Could not save snapshot", "No destination was selected.");
-            }
-            ui.update_snapshot_button();
-        });
-        self.state.borrow_mut().snapshot_dialog = Some(dialog.clone());
-        dialog.show();
-    }
-
     fn close(&self) {
         self.ptz.shutdown();
-        self.cancel_snapshot();
-        let mut state = self.state.borrow_mut();
-        state.closed = true;
-        if let Some(dialog) = state.recording_dialog.take() {
-            dialog.hide();
-        }
-        state.recording_starting = false;
-        state.recording_stopping = false;
-        if let Some(recorder) = state.recording.take() {
-            // The camera window is going away, so report a failure over the
-            // window it was opened from.
-            let parent = self
-                .window
+        // The camera window is going away, so a recording reports a failure
+        // over the window it was opened from.
+        self.capture.close(
+            self.window
                 .upgrade()
                 .and_then(|window| window.transient_for())
-                .map(|window| window.downgrade());
-            crate::finalize::finish_in_background(recorder, parent);
-        }
-        if let Some(cancel) = state.cancel.take() {
-            let _ = cancel.send(true);
-        }
-        state.responses = None;
+                .map(|window| window.downgrade()),
+        );
+        let mut state = self.state.borrow_mut();
+        state.closed = true;
+        state.connecting = None;
         stop_player(&mut state);
         self.drop_indicator.set_visible(false);
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
@@ -450,24 +114,20 @@ impl Ui {
 
     /// Closes a stream that ended or failed, and reconnects it later.
     fn retry_later(&self, message: &str) {
-        self.cancel_snapshot();
+        self.capture.cancel_snapshot();
         let now = Instant::now();
         let mut state = self.state.borrow_mut();
         if state.closed {
             return;
         }
-        if let Some(cancel) = state.cancel.take() {
-            let _ = cancel.send(true);
-        }
-        state.responses = None;
-        state.stream_uri = None;
+        state.connecting = None;
         stop_player(&mut state);
         let delay = state.backoff.next_delay(now);
         state.retry_at = Some(now + delay);
         drop(state);
         self.drop_indicator.set_visible(false);
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-        self.update_record_button();
+        self.capture.set_stream(None);
         self.status
             .set_text(&reconnect::waiting_message(message, delay));
         self.status.set_visible(true);
@@ -476,175 +136,46 @@ impl Ui {
 
     /// Reconnects at once, as when the user presses Retry.
     fn retry_now(&self) {
-        self.cancel_snapshot();
+        self.capture.cancel_snapshot();
         let mut state = self.state.borrow_mut();
         if state.closed {
             return;
         }
-        if let Some(cancel) = state.cancel.take() {
-            let _ = cancel.send(true);
-        }
-        state.responses = None;
-        state.stream_uri = None;
+        state.connecting = None;
         stop_player(&mut state);
         state.retry_at = None;
         state.backoff.reset();
         drop(state);
         self.drop_indicator.set_visible(false);
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-        self.update_record_button();
+        self.capture.set_stream(None);
         self.status.set_visible(true);
         self.connect_camera();
     }
 
     fn connect_camera(&self) {
         self.retry.set_visible(false);
-        let source = self.source.borrow();
-        let address = source.address.clone();
-        let username = source.username.clone();
-        let password = source.password.clone();
-        let selected = source.selected_profile.clone();
-        drop(source);
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let (response_tx, response_rx) = mpsc::channel();
-        let worker = std::thread::Builder::new()
-            .name("onvif-camera".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(_) => {
-                        let _ = response_tx.send(Response::Failed(
-                            "Could not initialize the camera connection.".into(),
-                        ));
-                        return;
-                    }
-                };
-                runtime.block_on(async move {
-                    let camera = match tokio::select! {
-                        biased;
-                        _ = cancel_rx.changed() => return,
-                        result = onvif::connect(&address, &username, &password) => result,
-                    } {
-                        Ok(camera) => camera,
-                        Err(error) => {
-                            let _ = response_tx.send(Response::Failed(error.to_string()));
-                            return;
-                        }
-                    };
-                    let profile = selected
-                        .as_ref()
-                        .and_then(|token| {
-                            camera
-                                .profiles
-                                .iter()
-                                .find(|profile| &profile.token == token)
-                        })
-                        .or_else(|| {
-                            camera.profiles.iter().find(|profile| {
-                                profile.codec.is_some()
-                                    || profile.width.is_some()
-                                    || profile.height.is_some()
-                            })
-                        })
-                        .or_else(|| camera.profiles.first());
-                    let Some(profile) = profile else {
-                        let _ = response_tx
-                            .send(Response::Failed("The camera has no media profiles.".into()));
-                        return;
-                    };
-                    let result = tokio::select! {
-                        biased;
-                        _ = cancel_rx.changed() => return,
-                        result = camera.stream_uri(&profile.token) => result,
-                    };
-                    let response = match result {
-                        Ok(uri) => Response::Stream {
-                            uri,
-                            profile: profile.name.clone(),
-                        },
-                        Err(error) => Response::Failed(error.to_string()),
-                    };
-                    let _ = response_tx.send(response);
-                });
-            });
-        if worker.is_err() {
+        let choice = ProfileChoice::Selected(self.source.borrow().selected_profile.clone());
+        let Ok(connecting) = stream::connect(&self.source.borrow(), choice, "onvif-camera") else {
             self.status
                 .set_text("Could not start the camera connection worker.");
             self.retry.set_visible(true);
             return;
-        }
-        let mut state = self.state.borrow_mut();
-        state.cancel = Some(cancel_tx);
-        state.responses = Some(response_rx);
+        };
+        self.state.borrow_mut().connecting = Some(connecting);
         self.status.set_text("Connecting to camera…");
     }
 
     fn start_player(&self, uri: &str) -> Result<(), StartError> {
-        gst::init().map_err(|_| StartError::setup("Could not initialize GStreamer."))?;
-        let source = self.source.borrow();
-        let username = source.username.clone();
-        let password = source.password.clone();
-        drop(source);
-        let invalid = || StartError::temporary("The camera returned an invalid stream URI.");
-        let mut uri = url::Url::parse(uri).map_err(|_| invalid())?;
-        if !uri.username().is_empty() || uri.password().is_some() {
-            uri.set_password(None).map_err(|_| invalid())?;
-            uri.set_username("").map_err(|_| invalid())?;
-        }
-        let sink = gst::ElementFactory::make("gtk4paintablesink")
-            .build()
-            .map_err(|_| StartError::setup("The GStreamer GTK4 video sink is not installed."))?;
-        let paintable = sink.property::<gtk::gdk::Paintable>("paintable");
-        let player = gst::ElementFactory::make("playbin")
-            .property("video-sink", &sink)
-            .property("uri", uri.as_str())
-            .property("volume", self.volume.value())
-            .property("mute", self.mute.is_active())
-            .build()
-            .map_err(|_| StartError::setup("The GStreamer playback plugin is not installed."))?;
-        player.connect("source-setup", false, move |values| {
-            if let Ok(source) = values[1].get::<gst::Element>() {
-                if source
-                    .factory()
-                    .is_some_and(|factory| factory.name() == "rtspsrc")
-                {
-                    source.set_property("latency", RTSP_LATENCY_MS);
-                    source.set_property("drop-on-latency", true);
-                    source.connect("new-manager", false, |values| {
-                        if let Ok(manager) = values[1].get::<gst::Element>() {
-                            manager.connect("new-jitterbuffer", false, |values| {
-                                if let Ok(buffer) = values[1].get::<gst::Element>() {
-                                    buffer.set_property("post-drop-messages", true);
-                                }
-                                None
-                            });
-                        }
-                        None
-                    });
-                }
-                if source.find_property("user-id").is_some()
-                    && source.find_property("user-pw").is_some()
-                {
-                    source.set_property("user-id", &username);
-                    source.set_property("user-pw", &password);
-                }
-            }
-            None
-        });
-        self.picture.set_paintable(Some(&paintable));
-        if player.set_state(gst::State::Playing).is_err() {
-            std::thread::spawn(move || {
-                let _ = player.set_state(gst::State::Null);
-            });
-            self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            return Err(StartError::temporary(
-                "Could not start the stream. Check the camera and GStreamer plugins.",
-            ));
-        }
-        self.state.borrow_mut().player = Some(player);
+        let options = PlayerOptions {
+            volume: self.volume.value(),
+            muted: self.mute.is_active(),
+            report_drops: true,
+        };
+        let player = stream::start_player(uri, &self.source.borrow(), &self.picture, &options)?;
+        self.capture
+            .set_stream(Some((&player.element, &player.uri)));
+        self.state.borrow_mut().player = Some(player.element);
         Ok(())
     }
 
@@ -652,112 +183,29 @@ impl Ui {
         if self.state.borrow().closed {
             return glib::ControlFlow::Break;
         }
-        let response = {
-            let state = self.state.borrow();
-            state.responses.as_ref().map(Receiver::try_recv)
-        };
-        match response {
-            Some(Ok(response)) => {
-                self.state.borrow_mut().responses = None;
-                match response {
-                    Response::Stream { uri, profile } => {
-                        let mut state = self.state.borrow_mut();
-                        state.stream_uri = Some(uri.clone());
-                        drop(state);
-                        self.update_record_button();
-                        self.title
-                            .set_subtitle(&subtitle(&self.source.borrow().model, &profile));
-                        match self.start_player(&uri) {
-                            Ok(()) => {
-                                self.status.set_visible(false);
-                                self.update_snapshot_button();
-                            }
-                            Err(error) if error.retry => self.retry_later(error.message),
-                            Err(error) => {
-                                self.state.borrow_mut().stream_uri = None;
-                                self.update_record_button();
-                                self.status.set_text(error.message);
-                                self.retry.set_visible(true);
-                            }
+        let response = self
+            .state
+            .borrow()
+            .connecting
+            .as_ref()
+            .and_then(Connecting::try_result);
+        if let Some(response) = response {
+            self.state.borrow_mut().connecting = None;
+            match response {
+                Connection::Stream { uri, profile } => {
+                    self.title
+                        .set_subtitle(&subtitle(&self.source.borrow().model, &profile));
+                    match self.start_player(&uri) {
+                        Ok(()) => self.status.set_visible(false),
+                        Err(error) if error.retry => self.retry_later(error.message),
+                        Err(error) => {
+                            self.status.set_text(error.message);
+                            self.retry.set_visible(true);
                         }
                     }
-                    Response::Failed(message) => self.retry_later(&message),
                 }
+                Connection::Failed(message) => self.retry_later(&message),
             }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.state.borrow_mut().responses = None;
-                self.retry_later("Camera connection ended unexpectedly.");
-            }
-            _ => {}
-        }
-        let snapshot = {
-            let state = self.state.borrow();
-            state.snapshot_response.as_ref().map(Receiver::try_recv)
-        };
-        match snapshot {
-            Some(Ok(result)) => {
-                let mut state = self.state.borrow_mut();
-                state.snapshot_response = None;
-                drop(state);
-                match result {
-                    Ok(snapshot) => self.save_snapshot(snapshot),
-                    Err(error) => {
-                        self.update_snapshot_button();
-                        self.snapshot_error("Could not capture snapshot", error);
-                    }
-                }
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                let mut state = self.state.borrow_mut();
-                state.snapshot_response = None;
-                drop(state);
-                self.update_snapshot_button();
-                self.snapshot_error(
-                    "Could not capture snapshot",
-                    "The snapshot worker ended unexpectedly.",
-                );
-            }
-            _ => {}
-        }
-        let recording_event = {
-            let state = self.state.borrow();
-            state
-                .recording
-                .as_ref()
-                .map(|recording| recording.try_event())
-        };
-        match recording_event {
-            Some(Ok(recording::Event::Started)) => {
-                self.state.borrow_mut().recording_starting = false;
-                self.update_record_button();
-            }
-            Some(Ok(recording::Event::Finished)) => {
-                let mut state = self.state.borrow_mut();
-                state.recording = None;
-                state.recording_starting = false;
-                state.recording_stopping = false;
-                drop(state);
-                self.update_record_button();
-            }
-            Some(Ok(recording::Event::Failed(error))) => {
-                let mut state = self.state.borrow_mut();
-                state.recording = None;
-                state.recording_starting = false;
-                state.recording_stopping = false;
-                drop(state);
-                self.update_record_button();
-                self.recording_error(&error);
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                let mut state = self.state.borrow_mut();
-                state.recording = None;
-                state.recording_starting = false;
-                state.recording_stopping = false;
-                drop(state);
-                self.update_record_button();
-                self.recording_error("The recording worker ended unexpectedly.");
-            }
-            Some(Err(TryRecvError::Empty)) | None => {}
         }
         let now = Instant::now();
         let mut failed = false;
@@ -812,7 +260,7 @@ impl Ui {
         let reconnect = {
             let mut state = self.state.borrow_mut();
             let due = state.retry_at.is_some_and(|at| now >= at)
-                && state.cancel.is_none()
+                && state.connecting.is_none()
                 && state.player.is_none();
             if due {
                 state.retry_at = None;
@@ -872,21 +320,7 @@ pub fn open(
     source: Source,
     on_select: impl Fn(String) + 'static,
 ) -> adw::Window {
-    let profile = source
-        .selected_profile
-        .as_ref()
-        .and_then(|token| {
-            source
-                .profiles
-                .iter()
-                .find(|profile| &profile.token == token)
-        })
-        .or_else(|| {
-            source.profiles.iter().find(|profile| {
-                profile.codec.is_some() || profile.width.is_some() || profile.height.is_some()
-            })
-        })
-        .or_else(|| source.profiles.first());
+    let profile = stream::window_profile(&source.profiles, source.selected_profile.as_deref());
     let (video_width, video_height) = initial_video_size(
         profile.and_then(|profile| profile.width),
         profile.and_then(|profile| profile.height),
@@ -962,18 +396,6 @@ pub fn open(
     profiles.add_css_class("flat");
     profiles.add_css_class("circular");
     toolbar.append(&profiles);
-    let snapshot_button = gtk::Button::from_icon_name("camera-photo-symbolic");
-    snapshot_button.set_tooltip_text(Some("Take snapshot"));
-    snapshot_button.add_css_class("flat");
-    snapshot_button.add_css_class("circular");
-    snapshot_button.set_sensitive(false);
-    toolbar.append(&snapshot_button);
-    let record_button = gtk::Button::from_icon_name("media-record-symbolic");
-    record_button.set_tooltip_text(Some("Record clip"));
-    record_button.add_css_class("flat");
-    record_button.add_css_class("circular");
-    record_button.set_sensitive(false);
-    toolbar.append(&record_button);
     overlay.add_overlay(&toolbar);
     layout.set_content(Some(&overlay));
     let window = adw::Window::builder()
@@ -987,17 +409,15 @@ pub fn open(
         .build();
     let (_, header_height, _, _) = header.measure(gtk::Orientation::Vertical, video_width);
     window.set_default_size(video_width, video_height + header_height);
-    let token = source
-        .selected_profile
-        .as_ref()
-        .filter(|token| {
-            source
-                .profiles
-                .iter()
-                .any(|profile| &profile.token == *token)
-        })
-        .cloned()
-        .or_else(|| Source::default_profile(&source.profiles));
+    let token = profile.map(|profile| profile.token.clone());
+    let window_weak = window.downgrade();
+    let capture = Capture::new(&source, move || {
+        window_weak
+            .upgrade()
+            .map(|window| window.upcast::<gtk::Window>())
+    });
+    toolbar.append(capture.snapshot_button());
+    toolbar.append(capture.record_button());
     let window_weak = window.downgrade();
     let ptz = PtzControl::new(source.clone(), token, move |error| {
         if let Some(window) = window_weak.upgrade() {
@@ -1019,8 +439,7 @@ pub fn open(
         drop_indicator,
         picture,
         window: window.downgrade(),
-        snapshot_button: snapshot_button.clone(),
-        record_button: record_button.clone(),
+        capture,
         ptz,
         mute: mute.clone(),
         volume: volume.clone(),
@@ -1088,18 +507,6 @@ pub fn open(
             ui.retry_now();
         }
     });
-    let weak = Rc::downgrade(&ui);
-    snapshot_button.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            ui.capture();
-        }
-    });
-    let weak = Rc::downgrade(&ui);
-    record_button.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            ui.choose_recording_destination();
-        }
-    });
     WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
         windows.retain(|(window, ui)| window.upgrade().is_some() && ui.upgrade().is_some());
@@ -1134,58 +541,30 @@ pub fn change_profile(window: &adw::Window, source: Source) {
                 .flatten()
         }) {
             ui.ptz.deactivate();
-            ui.cancel_snapshot();
+            ui.capture.cancel_snapshot();
             {
                 let mut state = ui.state.borrow_mut();
                 if state.closed {
                     return;
                 }
-                if let Some(cancel) = state.cancel.take() {
-                    let _ = cancel.send(true);
-                }
-                state.responses = None;
-                state.stream_uri = None;
+                state.connecting = None;
                 stop_player(&mut state);
                 state.retry_at = None;
                 state.backoff.reset();
             }
             ui.drop_indicator.set_visible(false);
             ui.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            let profile = source
-                .selected_profile
-                .as_ref()
-                .and_then(|token| {
-                    source
-                        .profiles
-                        .iter()
-                        .find(|profile| &profile.token == token)
-                })
-                .or_else(|| {
-                    source.profiles.iter().find(|profile| {
-                        profile.codec.is_some()
-                            || profile.width.is_some()
-                            || profile.height.is_some()
-                    })
-                })
-                .or_else(|| source.profiles.first());
+            ui.capture.set_stream(None);
+            ui.capture.set_camera(&source);
+            let profile =
+                stream::window_profile(&source.profiles, source.selected_profile.as_deref());
             ui.title.set_title(&source.name);
             ui.title.set_subtitle(&subtitle(
                 &source.model,
                 profile.map_or("", |profile| &profile.name),
             ));
-            *ui.source.borrow_mut() = source;
-            let source = ui.source.borrow().clone();
-            let token = source
-                .selected_profile
-                .as_ref()
-                .filter(|token| {
-                    source
-                        .profiles
-                        .iter()
-                        .any(|profile| &profile.token == *token)
-                })
-                .cloned()
-                .or_else(|| Source::default_profile(&source.profiles));
+            let token = profile.map(|profile| profile.token.clone());
+            *ui.source.borrow_mut() = source.clone();
             ui.ptz.configure(source, token);
             ui.update_profiles();
             ui.status.set_visible(true);
@@ -1196,73 +575,7 @@ pub fn change_profile(window: &adw::Window, source: Source) {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_frame, initial_video_size, suggested_filename};
-    use gst::prelude::*;
-    use gstreamer as gst;
-
-    #[test]
-    fn captures_decoded_frame_as_jpeg() {
-        gst::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.avi");
-        let generator = gst::parse::launch(
-            "videotestsrc num-buffers=10 ! video/x-raw,width=64,height=48,framerate=10/1 ! jpegenc ! avimux ! filesink name=output",
-        )
-        .unwrap()
-        .downcast::<gst::Pipeline>()
-        .unwrap();
-        generator
-            .by_name("output")
-            .unwrap()
-            .set_property("location", path.to_str().unwrap());
-        generator.set_state(gst::State::Playing).unwrap();
-        let message = generator
-            .bus()
-            .unwrap()
-            .timed_pop_filtered(
-                gst::ClockTime::from_seconds(10),
-                &[gst::MessageType::Eos, gst::MessageType::Error],
-            )
-            .expect("video generation timed out");
-        assert!(
-            matches!(message.view(), gst::MessageView::Eos(_)),
-            "{message:?}"
-        );
-        generator.set_state(gst::State::Null).unwrap();
-
-        let sink = gst::ElementFactory::make("fakesink").build().unwrap();
-        let player = gst::ElementFactory::make("playbin")
-            .property("uri", url::Url::from_file_path(path).unwrap().as_str())
-            .property("video-sink", sink)
-            .build()
-            .unwrap();
-        assert!(capture_frame(&player).is_err());
-        player.set_state(gst::State::Paused).unwrap();
-        let (result, current, _) = player.state(gst::ClockTime::from_seconds(10));
-        result.unwrap();
-        assert_eq!(current, gst::State::Paused);
-        let jpeg = capture_frame(&player).unwrap();
-        assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff]));
-        assert!(jpeg.ends_with(&[0xff, 0xd9]));
-        player.set_state(gst::State::Null).unwrap();
-    }
-
-    #[test]
-    fn capture_filenames_include_safe_camera_name_and_timestamp() {
-        assert_eq!(
-            suggested_filename(
-                "Front / Door",
-                "recording",
-                "mkv",
-                "2026-11-21_13-05-09.123"
-            ),
-            "Front---Door-recording-2026-11-21_13-05-09.123.mkv"
-        );
-        assert_eq!(
-            suggested_filename("", "snapshot", "jpg", "2026-11-21_13-05-09.123"),
-            "camera-snapshot-2026-11-21_13-05-09.123.jpg"
-        );
-    }
+    use super::initial_video_size;
 
     #[test]
     fn initial_video_size_fits_portrait_and_landscape_profiles() {
