@@ -1,14 +1,16 @@
 //! Asynchronous ONVIF device and media operations. Dropping a future cancels it.
 //!
 //! Credentials are held only in memory. ONVIF requests use a WS-Security
-//! UsernameToken digest. Use HTTPS when available: digest does not encrypt traffic.
+//! UsernameToken digest, or HTTP Digest authentication when the camera asks
+//! for it. Use HTTPS when available: neither digest encrypts traffic.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{NaiveDate, TimeDelta, Utc};
 use rand::{RngCore, rngs::OsRng};
-use reqwest::{Client, redirect::Policy};
+use reqwest::{Client, header::HeaderValue, redirect::Policy};
 use roxmltree::{Document, Node};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::{collections::HashMap, fmt, sync::Mutex, time::Duration};
 use url::Url;
 
@@ -90,6 +92,9 @@ struct Session {
     /// Added to the local clock for WS-Security timestamps, so a camera whose
     /// clock is off still accepts them.
     clock_offset: TimeDelta,
+    /// The camera's HTTP Digest challenge, once it asked for one. Later
+    /// requests answer it straight away.
+    digest: Mutex<Option<DigestChallenge>>,
 }
 
 impl Session {
@@ -110,6 +115,7 @@ impl Session {
             username: username.to_owned(),
             password: password.to_owned(),
             clock_offset,
+            digest: Mutex::new(None),
         })
     }
 
@@ -120,14 +126,234 @@ impl Session {
         operation: &str,
         body: &str,
     ) -> Result<String, Error> {
-        let mut nonce = [0u8; 20];
-        OsRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| error("Could not generate a secure authentication nonce"))?;
-        let created =
-            (Utc::now() + self.clock_offset).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let xml = envelope(body, &self.username, &self.password, &nonce, &created);
-        post(&self.client, url, namespace, operation, xml).await
+        // Each use of a nonce needs a higher count, also across concurrent requests.
+        let cached = self.digest.lock().unwrap().as_mut().map(|challenge| {
+            challenge.count = challenge.count.wrapping_add(1);
+            challenge.clone()
+        });
+        // A cached challenge may have expired: answer the camera's new one
+        // once. A fresh challenge that fails means the credentials are wrong.
+        let mut renewals = usize::from(cached.is_some());
+        let mut challenge = match cached {
+            Some(challenge) => challenge,
+            None => {
+                let mut nonce = [0u8; 20];
+                random_bytes(&mut nonce)?;
+                let created = (Utc::now() + self.clock_offset)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let xml = envelope(body, &self.username, &self.password, &nonce, &created);
+                match exchange(&self.client, url, namespace, operation, xml, None).await? {
+                    Reply::Body(text) => return Ok(text),
+                    // A camera that rejects the UsernameToken may still accept
+                    // an HTTP Digest login.
+                    Reply::Unauthorized(Some(challenge)) => challenge.first_use(),
+                    Reply::Unauthorized(None) => return Err(authentication_error()),
+                }
+            }
+        };
+        loop {
+            let authorization = challenge.authorize(url, &self.username, &self.password)?;
+            let xml = unauthenticated_envelope(body);
+            match exchange(
+                &self.client,
+                url,
+                namespace,
+                operation,
+                xml,
+                Some(authorization),
+            )
+            .await?
+            {
+                Reply::Body(text) => {
+                    let mut cached = self.digest.lock().unwrap();
+                    match cached.as_mut() {
+                        Some(current) if current.nonce == challenge.nonce => {
+                            current.count = current.count.max(challenge.count);
+                        }
+                        _ => *cached = Some(challenge),
+                    }
+                    return Ok(text);
+                }
+                Reply::Unauthorized(Some(next)) if renewals > 0 => {
+                    renewals -= 1;
+                    challenge = next.first_use();
+                }
+                Reply::Unauthorized(_) => {
+                    self.digest.lock().unwrap().take();
+                    return Err(authentication_error());
+                }
+            }
+        }
+    }
+}
+
+fn random_bytes(bytes: &mut [u8]) -> Result<(), Error> {
+    OsRng
+        .try_fill_bytes(bytes)
+        .map_err(|_| error("Could not generate a secure authentication nonce"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestAlgorithm {
+    Md5,
+    Sha256,
+}
+
+/// An HTTP Digest challenge (RFC 7616) from a WWW-Authenticate header.
+#[derive(Clone, Debug)]
+struct DigestChallenge {
+    realm: String,
+    nonce: String,
+    opaque: Option<String>,
+    algorithm: DigestAlgorithm,
+    session: bool,
+    /// Whether the camera asked for qop=auth; without it, the RFC 2069 form is used.
+    qop: bool,
+    /// How many requests have answered this nonce, including the current one.
+    count: u32,
+}
+
+impl DigestChallenge {
+    /// Pick the strongest supported challenge among the header values.
+    fn select<'a>(headers: impl IntoIterator<Item = &'a HeaderValue>) -> Option<Self> {
+        headers
+            .into_iter()
+            .filter_map(|value| Self::parse(value.to_str().ok()?))
+            .max_by_key(|challenge| challenge.algorithm == DigestAlgorithm::Sha256)
+    }
+
+    fn parse(header: &str) -> Option<Self> {
+        let (scheme, mut rest) = header.trim().split_once(char::is_whitespace)?;
+        if !scheme.eq_ignore_ascii_case("Digest") {
+            return None;
+        }
+        let mut params = HashMap::new();
+        loop {
+            rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+            let Some((key, after)) = rest.split_once('=') else {
+                break;
+            };
+            let key = key.trim();
+            // Another challenge follows in the same header.
+            if key.is_empty() || key.contains(char::is_whitespace) {
+                break;
+            }
+            let after = after.trim_start();
+            let value = if let Some(quoted) = after.strip_prefix('"') {
+                let mut value = String::new();
+                let mut chars = quoted.char_indices();
+                let mut end = None;
+                while let Some((i, c)) = chars.next() {
+                    match c {
+                        '\\' => value.extend(chars.next().map(|(_, c)| c)),
+                        '"' => {
+                            end = Some(i + 1);
+                            break;
+                        }
+                        c => value.push(c),
+                    }
+                }
+                rest = &quoted[end?..];
+                value
+            } else {
+                let end = after.find(',').unwrap_or(after.len());
+                rest = &after[end..];
+                after[..end].trim().to_owned()
+            };
+            params.insert(key.to_ascii_lowercase(), value);
+        }
+        let algorithm = params
+            .get("algorithm")
+            .map_or("MD5".to_owned(), |a| a.to_ascii_uppercase());
+        let (algorithm, session) = match algorithm.as_str() {
+            "MD5" => (DigestAlgorithm::Md5, false),
+            "MD5-SESS" => (DigestAlgorithm::Md5, true),
+            "SHA-256" => (DigestAlgorithm::Sha256, false),
+            "SHA-256-SESS" => (DigestAlgorithm::Sha256, true),
+            _ => return None,
+        };
+        let qop = match params.get("qop") {
+            None => false,
+            // Integrity protection (auth-int) is not supported.
+            Some(qop) if qop.split(',').any(|q| q.trim() == "auth") => true,
+            Some(_) => return None,
+        };
+        Some(Self {
+            realm: params.remove("realm")?,
+            nonce: params.remove("nonce").filter(|n| !n.is_empty())?,
+            opaque: params.remove("opaque"),
+            algorithm,
+            session,
+            qop,
+            count: 0,
+        })
+    }
+
+    fn first_use(mut self) -> Self {
+        self.count = 1;
+        self
+    }
+
+    fn hash(&self, data: &str) -> String {
+        let digest: Vec<u8> = match self.algorithm {
+            DigestAlgorithm::Md5 => md5::Md5::digest(data.as_bytes()).to_vec(),
+            DigestAlgorithm::Sha256 => Sha256::digest(data.as_bytes()).to_vec(),
+        };
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn response(
+        &self,
+        method: &str,
+        uri: &str,
+        username: &str,
+        password: &str,
+        cnonce: &str,
+        count: &str,
+    ) -> String {
+        let mut ha1 = self.hash(&format!("{username}:{}:{password}", self.realm));
+        if self.session {
+            ha1 = self.hash(&format!("{ha1}:{}:{cnonce}", self.nonce));
+        }
+        let ha2 = self.hash(&format!("{method}:{uri}"));
+        if self.qop {
+            self.hash(&format!("{ha1}:{}:{count}:{cnonce}:auth:{ha2}", self.nonce))
+        } else {
+            self.hash(&format!("{ha1}:{}:{ha2}", self.nonce))
+        }
+    }
+
+    /// The Authorization header for a POST to `url`, answering this nonce for
+    /// the `count`th time.
+    fn authorize(&self, url: &Url, username: &str, password: &str) -> Result<HeaderValue, Error> {
+        let count = format!("{:08x}", self.count);
+        let mut cnonce = [0u8; 16];
+        random_bytes(&mut cnonce)?;
+        let cnonce: String = cnonce.iter().map(|b| format!("{b:02x}")).collect();
+        let uri = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        let response = self.response("POST", uri, username, password, &cnonce, &count);
+        let algorithm = match (self.algorithm, self.session) {
+            (DigestAlgorithm::Md5, false) => "MD5",
+            (DigestAlgorithm::Md5, true) => "MD5-sess",
+            (DigestAlgorithm::Sha256, false) => "SHA-256",
+            (DigestAlgorithm::Sha256, true) => "SHA-256-sess",
+        };
+        let quote = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut header = format!(
+            r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", algorithm={algorithm}, response="{response}""#,
+            quote(username),
+            quote(&self.realm),
+            quote(&self.nonce),
+            quote(uri),
+        );
+        if self.qop {
+            header.push_str(&format!(r#", qop=auth, nc={count}, cnonce="{cnonce}""#));
+        }
+        if let Some(opaque) = &self.opaque {
+            header.push_str(&format!(r#", opaque="{}""#, quote(opaque)));
+        }
+        HeaderValue::from_bytes(header.as_bytes())
+            .map_err(|_| error("The username cannot be sent to the camera"))
     }
 }
 
@@ -454,6 +680,13 @@ fn soap_envelope(header: &str, body: &str) -> String {
     )
 }
 
+enum Reply {
+    Body(String),
+    /// HTTP 401 or 403, with the strongest supported HTTP Digest challenge.
+    Unauthorized(Option<DigestChallenge>),
+}
+
+/// Send a request that carries no login, or its own.
 async fn post(
     client: &Client,
     url: &Url,
@@ -461,26 +694,45 @@ async fn post(
     operation: &str,
     xml: String,
 ) -> Result<String, Error> {
+    match exchange(client, url, namespace, operation, xml, None).await? {
+        Reply::Body(text) => Ok(text),
+        Reply::Unauthorized(_) => Err(authentication_error()),
+    }
+}
+
+async fn exchange(
+    client: &Client,
+    url: &Url,
+    namespace: &str,
+    operation: &str,
+    xml: String,
+    authorization: Option<HeaderValue>,
+) -> Result<Reply, Error> {
     let content_type =
         format!("application/soap+xml; charset=utf-8; action=\"{namespace}/{operation}\"");
-    let mut response = client
+    let mut request = client
         .post(url.clone())
-        .header(reqwest::header::CONTENT_TYPE, content_type)
-        .body(xml)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                network_error("Camera request timed out; check its address and network connection")
-            } else {
-                network_error(
-                    "Could not reach the camera; check its address and network connection",
-                )
-            }
-        })?;
+        .header(reqwest::header::CONTENT_TYPE, content_type);
+    if let Some(authorization) = authorization {
+        request = request.header(reqwest::header::AUTHORIZATION, authorization);
+    }
+    let mut response = request.body(xml).send().await.map_err(|e| {
+        if e.is_timeout() {
+            network_error("Camera request timed out; check its address and network connection")
+        } else {
+            network_error("Could not reach the camera; check its address and network connection")
+        }
+    })?;
     let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(authentication_error());
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(Reply::Unauthorized(DigestChallenge::select(
+            response
+                .headers()
+                .get_all(reqwest::header::WWW_AUTHENTICATE),
+        )));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Ok(Reply::Unauthorized(None));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -508,7 +760,7 @@ async fn post(
             kind: ErrorKind::Other,
         });
     }
-    Ok(text)
+    Ok(Reply::Body(text))
 }
 
 fn authentication_error() -> Error {
@@ -1413,6 +1665,176 @@ mod tests {
         let Err(error) = connect(&address, "user", "password").await else {
             panic!("connected despite an authentication fault");
         };
+        assert_eq!(error.kind, ErrorKind::Authentication);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn digest_responses_match_the_rfc_examples() {
+        // RFC 2617, section 3.5.
+        let challenge = DigestChallenge::parse(
+            r#"Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#,
+        )
+        .unwrap();
+        assert_eq!(challenge.algorithm, DigestAlgorithm::Md5);
+        assert_eq!(
+            challenge.opaque.as_deref(),
+            Some("5ccc069c403ebaf9f0171e9517f40e41")
+        );
+        assert_eq!(
+            challenge.response(
+                "GET",
+                "/dir/index.html",
+                "Mufasa",
+                "Circle Of Life",
+                "0a4f113b",
+                "00000001"
+            ),
+            "6629fae49393a05397450978507c4ef1"
+        );
+        // RFC 7616, section 3.9.1.
+        let header = |algorithm| {
+            format!(
+                r#"Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm={algorithm}, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#
+            )
+        };
+        let response = |algorithm| {
+            DigestChallenge::parse(&header(algorithm))
+                .unwrap()
+                .response(
+                    "GET",
+                    "/dir/index.html",
+                    "Mufasa",
+                    "Circle of Life",
+                    "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+                    "00000001",
+                )
+        };
+        assert_eq!(response("MD5"), "8ca523f5e9506fed4657c9700eebdbec");
+        assert_eq!(
+            response("SHA-256"),
+            "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+        );
+        let values = [
+            HeaderValue::from_str(&header("MD5")).unwrap(),
+            HeaderValue::from_str(&header("SHA-256")).unwrap(),
+            HeaderValue::from_static("Basic realm=\"camera\""),
+        ];
+        assert_eq!(
+            DigestChallenge::select(&values).unwrap().algorithm,
+            DigestAlgorithm::Sha256
+        );
+        assert!(DigestChallenge::parse("Basic realm=\"camera\"").is_none());
+        assert!(
+            DigestChallenge::parse("Digest realm=\"a\", nonce=\"b\", qop=\"auth-int\"").is_none()
+        );
+        assert!(
+            DigestChallenge::parse("Digest realm=\"a\", nonce=\"b\", algorithm=SHA-512-256")
+                .is_none()
+        );
+        assert!(DigestChallenge::parse("Digest realm=\"a\"").is_none());
+    }
+
+    #[test]
+    fn digest_authorization_quotes_values_and_counts_uses() {
+        let challenge = DigestChallenge::parse(
+            r#"Digest realm="cam \"1\"", nonce="abc", qop=auth, algorithm=MD5-sess"#,
+        )
+        .unwrap()
+        .first_use();
+        assert_eq!(challenge.realm, "cam \"1\"");
+        let url = Url::parse("http://camera/onvif/device_service?x=1").unwrap();
+        let header = challenge.authorize(&url, "a\"b", "pw").unwrap();
+        let header = header.to_str().unwrap();
+        assert!(header.starts_with(r#"Digest username="a\"b", realm="cam \"1\"", nonce="abc", uri="/onvif/device_service?x=1", algorithm=MD5-sess, response=""#));
+        assert!(header.contains(", qop=auth, nc=00000001, cnonce=\""));
+        assert!(!header.contains("pw"));
+    }
+
+    fn authorization(received: &Received) -> Option<&str> {
+        received.headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("authorization")
+                .then_some(value.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_http_digest_and_renews_expired_nonces() {
+        let challenge = |nonce: &str| Exchange {
+            status: "401 Unauthorized",
+            headers: format!(
+                "WWW-Authenticate: Basic realm=\"camera\"\r\nWWW-Authenticate: Digest realm=\"camera\", nonce=\"{nonce}\", qop=\"auth\"\r\n"
+            ),
+            ..reply("GetDeviceInformation", String::new())
+        };
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            challenge("first"),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            reply(
+                "GetServices",
+                soap(&format!(
+                    "<d:GetServicesResponse><d:Service><d:Namespace>{MEDIA}</d:Namespace><d:XAddr>/media</d:XAddr></d:Service></d:GetServicesResponse>"
+                )),
+            ),
+            Exchange {
+                operation: "GetProfiles",
+                ..challenge("second")
+            },
+            reply(
+                "GetProfiles",
+                soap(
+                    "<m:GetProfilesResponse><m:Profiles token='main'><t:Name>Main</t:Name></m:Profiles></m:GetProfilesResponse>",
+                ),
+            ),
+        ]);
+        let camera = connect(&address, "user", "super-secret").await.unwrap();
+        assert_eq!(camera.profiles[0].token, "main");
+        let received = server.join().unwrap();
+        assert!(received.iter().all(|r| !r.body.contains("super-secret")));
+        // The first attempt uses a UsernameToken, the retry HTTP Digest only.
+        assert!(received[1].body.contains("UsernameToken"));
+        assert!(authorization(&received[1]).is_none());
+        let digest: Vec<_> = received[2..]
+            .iter()
+            .map(|r| {
+                assert!(!r.body.contains("UsernameToken"));
+                authorization(r).unwrap()
+            })
+            .collect();
+        assert!(digest[0].contains(r#"nonce="first""#) && digest[0].contains("nc=00000001"));
+        // Later requests answer the cached challenge without a new round trip.
+        assert!(digest[1].contains(r#"nonce="first""#) && digest[1].contains("nc=00000002"));
+        assert!(digest[2].contains(r#"nonce="first""#) && digest[2].contains("nc=00000003"));
+        // An expired nonce is renewed once.
+        assert!(digest[3].contains(r#"nonce="second""#) && digest[3].contains("nc=00000001"));
+        assert!(digest[0].contains(r#"uri="/onvif/device_service""#));
+        assert!(digest[2].contains(r#"uri="/media""#));
+    }
+
+    #[tokio::test]
+    async fn rejected_digest_credentials_fail_without_looping() {
+        let challenge = Exchange {
+            status: "401 Unauthorized",
+            headers: "WWW-Authenticate: Digest realm=\"camera\", nonce=\"n\"\r\n".to_owned(),
+            ..reply("GetDeviceInformation", String::new())
+        };
+        let again = Exchange {
+            headers: challenge.headers.clone(),
+            ..reply("GetDeviceInformation", String::new())
+        };
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            challenge,
+            Exchange {
+                status: "401 Unauthorized",
+                ..again
+            },
+        ]);
+        let error = device_information(&address, "user", "wrong")
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Authentication);
         server.join().unwrap();
     }
