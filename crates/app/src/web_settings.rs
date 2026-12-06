@@ -8,7 +8,13 @@
 use crate::web_config::{self, Config};
 use adw::prelude::*;
 use adw::{glib, gtk};
-use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
+use std::{
+    cell::Cell,
+    net::{IpAddr, SocketAddr},
+    rc::Rc,
+    sync::mpsc,
+    time::Duration,
+};
 
 type ApplyResult = Result<(), String>;
 
@@ -52,6 +58,7 @@ fn work<T: Send + 'static>(
 struct Form {
     window: adw::Window,
     enabled: gtk::Switch,
+    bind: adw::EntryRow,
     port: adw::EntryRow,
     username: adw::EntryRow,
     password: adw::PasswordEntryRow,
@@ -78,6 +85,7 @@ impl Form {
                 match result {
                     Ok(config) => {
                         ui.enabled.set_active(config.enabled);
+                        ui.bind.set_text(&config.bind.to_string());
                         ui.port.set_text(&config.port.to_string());
                         ui.username.set_text(&config.username);
                         ui.password.set_text(&config.password);
@@ -96,6 +104,35 @@ impl Form {
     }
 }
 
+/// Parses a listen address, accepting an IPv6 address with or without brackets.
+fn parse_bind(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(text);
+    text.parse().ok()
+}
+
+/// Where to point a browser, given the listen address being edited. `lan` is this
+/// computer's address on the default route, when known.
+fn address_hint(lan: Option<&str>, bind: &str, port: &str) -> String {
+    let lan = lan.unwrap_or("<this computer’s LAN IP address>");
+    match parse_bind(bind) {
+        Some(ip) if ip.is_loopback() => format!(
+            "Only browsers on this computer can connect, at http://{}/.",
+            SocketAddr::new(ip, port.trim().parse().unwrap_or(0))
+        ),
+        Some(ip) if !ip.is_unspecified() => format!(
+            "On the same network, try http://{}/. Allow the port through your firewall if needed.",
+            SocketAddr::new(ip, port.trim().parse().unwrap_or(0))
+        ),
+        _ => format!(
+            "On the same network, try http://{lan}:{port}/. The address follows the default route; other interfaces may use a different address. Allow the port through your firewall if needed."
+        ),
+    }
+}
+
 /// Open the settings window. `on_apply` runs after each successful save and
 /// should start/reconfigure/stop the server, returning a receiver for its result.
 /// Callers should separately load settings at startup on a worker thread and
@@ -109,11 +146,15 @@ pub fn open(
     let enabled_row = adw::ActionRow::builder().title("Enable LAN viewer").build();
     enabled_row.add_suffix(&enabled);
     enabled_row.set_activatable_widget(Some(&enabled));
+    let bind = adw::EntryRow::builder()
+        .title("Listen address (0.0.0.0 = all IPv4, :: = all, or one IP)")
+        .build();
     let port = adw::EntryRow::builder().title("Port (1–65535)").build();
     let username = adw::EntryRow::builder().title("Username").build();
     let password = adw::PasswordEntryRow::builder().title("Password").build();
     let fields = adw::PreferencesGroup::new();
     fields.add(&enabled_row);
+    fields.add(&bind);
     fields.add(&port);
     fields.add(&username);
     fields.add(&password);
@@ -133,14 +174,19 @@ pub fn open(
     let info = gtk::Label::new(None);
     let update_info = {
         let info = info.clone();
-        move |port: &adw::EntryRow| {
-            let address = address
-                .as_deref()
-                .unwrap_or("<this computer’s LAN IP address>");
-            info.set_text(&format!("On the same network, try http://{address}:{}/. The address follows the default route; other interfaces may use a different address. Allow the port through your firewall if needed.", port.text()));
-        }
+        let bind = bind.clone();
+        let port = port.clone();
+        Rc::new(move || {
+            info.set_text(&address_hint(
+                address.as_deref(),
+                &bind.text(),
+                &port.text(),
+            ));
+        })
     };
-    port.connect_changed(move |port| update_info(port));
+    let update = Rc::clone(&update_info);
+    bind.connect_changed(move |_| update());
+    port.connect_changed(move |_| update_info());
     info.set_wrap(true);
     info.set_xalign(0.0);
     let status = gtk::Label::new(None);
@@ -181,6 +227,7 @@ pub fn open(
     let ui = Rc::new(Form {
         window,
         enabled,
+        bind,
         port,
         username,
         password,
@@ -206,8 +253,15 @@ pub fn open(
                 return;
             }
         };
+        let Some(bind) = parse_bind(&ui.bind.text()) else {
+            ui.message(
+                "Enter the IP address to listen on, such as 0.0.0.0 (all IPv4 interfaces), :: (all interfaces) or 127.0.0.1 (this computer only).",
+            );
+            return;
+        };
         let config = Config {
             enabled: ui.enabled.is_active(),
+            bind,
             port,
             username: ui.username.text().to_string(),
             password: ui.password.text().to_string(),
@@ -260,4 +314,34 @@ pub fn open(
     });
     ui.load();
     ui.window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_addresses_parse_with_or_without_brackets() {
+        assert_eq!(parse_bind(" 0.0.0.0 "), Some("0.0.0.0".parse().unwrap()));
+        assert_eq!(parse_bind("::"), Some("::".parse().unwrap()));
+        assert_eq!(parse_bind("[::1]"), Some("::1".parse().unwrap()));
+        assert_eq!(parse_bind("localhost"), None);
+        assert_eq!(parse_bind(""), None);
+    }
+
+    #[test]
+    fn address_hint_follows_the_listen_address() {
+        assert!(
+            address_hint(Some("192.168.1.5"), "0.0.0.0", "8080")
+                .contains("http://192.168.1.5:8080/")
+        );
+        assert!(
+            address_hint(Some("192.168.1.5"), "::", "8080").contains("http://192.168.1.5:8080/")
+        );
+        assert!(
+            address_hint(None, "::1", "8080")
+                .contains("Only browsers on this computer can connect, at http://[::1]:8080/")
+        );
+        assert!(address_hint(None, "10.0.0.2", "80").contains("http://10.0.0.2:80/"));
+    }
 }

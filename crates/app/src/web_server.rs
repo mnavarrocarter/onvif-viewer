@@ -101,8 +101,9 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
 }
 fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server, String> {
     crate::web_config::validate(&config).map_err(|e| e.to_string())?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, config.port))
-        .map_err(|e| format!("Cannot bind LAN viewer port {}: {e}", config.port))?;
+    let address = SocketAddr::new(config.bind, config.port);
+    let listener = TcpListener::bind(address)
+        .map_err(|e| format!("Cannot listen for the LAN viewer on {address}: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|_| "Cannot configure LAN listener".to_owned())?;
@@ -302,6 +303,9 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
     response
         .headers_mut()
         .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, "default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
     response
 }
@@ -791,6 +795,7 @@ mod tests {
         let server = start_with(
             Config {
                 enabled: true,
+                bind: Ipv4Addr::LOCALHOST.into(),
                 port,
                 username: "user".into(),
                 password: "pass".into(),
@@ -967,6 +972,46 @@ mod tests {
     }
 
     #[test]
+    fn listens_on_the_configured_address() {
+        // Skip where IPv6 is unavailable.
+        let Ok(probe) = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let server = start(
+            Config {
+                enabled: true,
+                bind: std::net::Ipv6Addr::LOCALHOST.into(),
+                port,
+                username: "user".into(),
+                password: "pass".into(),
+            },
+            Arc::new(RwLock::new(Vec::new())),
+        )
+        .unwrap();
+        let mut socket =
+            std::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .write_all(
+                format!(
+                    "GET /app.js HTTP/1.1\r\nHost: [::1]:{port}\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        // Not on other addresses.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        drop(server);
+    }
+
+    #[test]
     fn listener_authenticates_assets_and_rejects_rebinding_and_cross_origin() {
         let (server, port) = test_server(LIMITS);
         let get = |host: String, auth: &str| {
@@ -974,13 +1019,12 @@ mod tests {
         };
         let host = format!("127.0.0.1:{port}");
         assert!(request(port, get(host.clone(), "")).starts_with("HTTP/1.1 401"));
-        assert!(
-            request(
-                port,
-                get(host.clone(), "Authorization: Basic dXNlcjpwYXNz\r\n")
-            )
-            .starts_with("HTTP/1.1 200")
+        let response = request(
+            port,
+            get(host.clone(), "Authorization: Basic dXNlcjpwYXNz\r\n"),
         );
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains("referrer-policy: no-referrer\r\n"));
         assert!(
             request(
                 port,

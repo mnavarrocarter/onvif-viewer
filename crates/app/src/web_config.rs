@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, OpenOptions},
     io,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -15,6 +16,9 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone)]
 pub struct Config {
     pub enabled: bool,
+    /// The local address to listen on. The default, 0.0.0.0, accepts IPv4 connections
+    /// on every interface; `::` usually accepts both IPv4 and IPv6.
+    pub bind: IpAddr,
     pub port: u16,
     pub username: String,
     pub password: String,
@@ -24,6 +28,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 8080,
             username: String::new(),
             password: String::new(),
@@ -78,8 +83,23 @@ fn with_store<T>(f: impl FnOnce(&mut Connection) -> Result<T, Error>) -> Result<
     let mut db = Connection::open(dir.join("web-settings.sqlite3")).map_err(|_| db_error())?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|_| db_error())?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL, secret_key TEXT); CREATE TABLE IF NOT EXISTS secret_cleanup (secret_key TEXT PRIMARY KEY);").map_err(|_| db_error())?;
+    prepare(&db).map_err(|_| db_error())?;
     f(&mut db)
+}
+
+/// Creates the tables, and adds columns that older versions did not have.
+fn prepare(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL, secret_key TEXT); CREATE TABLE IF NOT EXISTS secret_cleanup (secret_key TEXT PRIMARY KEY);")?;
+    let has_bind: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('settings') WHERE name='bind_address')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_bind {
+        // NULL, in rows saved by older versions, means the default address.
+        db.execute("ALTER TABLE settings ADD COLUMN bind_address TEXT", [])?;
+    }
+    Ok(())
 }
 
 /// Load settings, returning disabled defaults on a fresh installation.
@@ -88,7 +108,7 @@ pub fn load() -> Result<Config, Error> {
     with_store(|db| {
         let row = db
             .query_row(
-                "SELECT enabled, port, username, secret_key FROM settings WHERE id=1",
+                "SELECT enabled, port, username, secret_key, bind_address FROM settings WHERE id=1",
                 [],
                 |row| {
                     Ok((
@@ -96,13 +116,20 @@ pub fn load() -> Result<Config, Error> {
                         row.get::<_, u16>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(|_| db_error())?;
-        let Some((enabled, port, username, key)) = row else {
+        let Some((enabled, port, username, key, bind)) = row else {
             return Ok(Config::default());
+        };
+        let bind = match bind {
+            Some(bind) => bind
+                .parse()
+                .map_err(|_| error("The saved LAN viewer listen address is invalid."))?,
+            None => Config::default().bind,
         };
         let password = match key {
             Some(key) => entry(&key)?.get_password().map_err(|_| secret_error())?,
@@ -110,6 +137,7 @@ pub fn load() -> Result<Config, Error> {
         };
         let config = Config {
             enabled,
+            bind,
             port,
             username,
             password,
@@ -191,7 +219,7 @@ pub fn save(config: &Config) -> Result<(), Error> {
             Some(key)
         };
         let tx = db.transaction().map_err(|_| db_error())?;
-        tx.execute("INSERT INTO settings (id, enabled, port, username, secret_key) VALUES (1, ?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, port=excluded.port, username=excluded.username, secret_key=excluded.secret_key", params![config.enabled, config.port, config.username, key]).map_err(|_| db_error())?;
+        tx.execute("INSERT INTO settings (id, enabled, port, username, secret_key, bind_address) VALUES (1, ?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, port=excluded.port, username=excluded.username, secret_key=excluded.secret_key, bind_address=excluded.bind_address", params![config.enabled, config.port, config.username, key, config.bind.to_string()]).map_err(|_| db_error())?;
         if let Some(old) = old.as_deref() {
             tx.execute("INSERT OR IGNORE INTO secret_cleanup VALUES (?1)", [old])
                 .map_err(|_| db_error())?;
@@ -218,6 +246,7 @@ mod tests {
     fn config(enabled: bool, password: &str) -> Config {
         Config {
             enabled,
+            bind: Config::default().bind,
             port: 8080,
             username: "user".into(),
             password: password.into(),
@@ -236,5 +265,18 @@ mod tests {
         assert!(validate_new(&config(true, "")).is_err());
         // Settings saved before the rule existed still load and run.
         assert!(validate(&config(true, "short")).is_ok());
+    }
+
+    #[test]
+    fn older_settings_gain_a_default_listen_address() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL, secret_key TEXT); INSERT INTO settings VALUES (1, 1, 8080, 'user', NULL);").unwrap();
+        prepare(&db).unwrap();
+        // Preparing again leaves the schema as it is.
+        prepare(&db).unwrap();
+        let bind: Option<String> = db
+            .query_row("SELECT bind_address FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(bind, None);
     }
 }
