@@ -9,49 +9,38 @@ use crate::web_config::{self, Config};
 use adw::prelude::*;
 use adw::{glib, gtk};
 use std::{
-    cell::Cell,
+    cell::RefCell,
     net::{IpAddr, SocketAddr},
     rc::Rc,
-    sync::mpsc,
-    time::Duration,
 };
+use tokio::sync::oneshot;
 
 type ApplyResult = Result<(), String>;
 
+/// Calls `callback` on the main loop once `rx` has an answer.
 fn wait_for<T: 'static>(
-    rx: mpsc::Receiver<Result<T, String>>,
+    rx: oneshot::Receiver<Result<T, String>>,
     callback: impl FnOnce(Result<T, String>) + 'static,
 ) {
-    let mut callback = Some(callback);
-    glib::timeout_add_local(Duration::from_millis(50), move || {
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err("The LAN settings worker stopped. Try again.".to_owned())
-            }
-        };
-        callback.take().unwrap()(result);
-        glib::ControlFlow::Break
+    glib::spawn_future_local(async move {
+        callback(
+            rx.await
+                .unwrap_or_else(|_| Err("The LAN settings worker stopped. Try again.".to_owned())),
+        );
     });
 }
 
 fn work<T: Send + 'static>(
     task: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> mpsc::Receiver<Result<T, String>> {
-    let (tx, rx) = mpsc::channel();
-    let failure = tx.clone();
-    if std::thread::Builder::new()
+) -> oneshot::Receiver<Result<T, String>> {
+    let (tx, rx) = oneshot::channel();
+    // If the thread cannot start, dropping `tx` reports that the worker
+    // stopped.
+    let _ = std::thread::Builder::new()
         .name("lan-settings".into())
         .spawn(move || {
             let _ = tx.send(task());
-        })
-        .is_err()
-    {
-        let _ = failure.send(Err(
-            "Could not start the LAN settings worker. Try again.".to_owned()
-        ));
-    }
+        });
     rx
 }
 
@@ -139,7 +128,7 @@ fn address_hint(lan: Option<&str>, bind: &str, port: &str) -> String {
 /// show errors without terminating the GTK application.
 pub fn open(
     parent: &adw::ApplicationWindow,
-    on_apply: impl Fn(Config) -> mpsc::Receiver<ApplyResult> + 'static,
+    on_apply: impl Fn(Config) -> oneshot::Receiver<ApplyResult> + 'static,
 ) {
     let enabled = gtk::Switch::new();
     enabled.set_valign(gtk::Align::Center);
@@ -301,18 +290,10 @@ pub fn open(
             },
         );
     });
-    // The timer owns the form until the window's destroy signal fires.
-    let closed = Rc::new(Cell::new(false));
-    let destroyed = Rc::clone(&closed);
-    ui.window.connect_destroy(move |_| destroyed.set(true));
-    let keep_alive = Rc::clone(&ui);
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        if closed.get() {
-            glib::ControlFlow::Break
-        } else {
-            let _ = &keep_alive;
-            glib::ControlFlow::Continue
-        }
+    // The window owns the form until it is destroyed.
+    let keep_alive = RefCell::new(Some(Rc::clone(&ui)));
+    ui.window.connect_destroy(move |_| {
+        keep_alive.take();
     });
     ui.load();
     ui.window.present();

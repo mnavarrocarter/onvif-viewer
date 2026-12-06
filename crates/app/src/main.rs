@@ -1,7 +1,6 @@
 mod add_camera;
 mod capture;
 mod feed;
-mod finalize;
 mod grid_layout;
 mod grid_playback;
 mod library;
@@ -9,10 +8,12 @@ mod library_store;
 mod ptz;
 mod ptz_lease;
 mod reconnect;
+mod recorder;
 mod settings;
 mod storage;
 mod stream;
-mod timer;
+#[cfg(test)]
+mod testing;
 #[cfg(feature = "lan-viewer")]
 mod web_config;
 #[cfg(feature = "lan-viewer")]
@@ -37,8 +38,6 @@ use adw::prelude::*;
 use adw::{Application, ApplicationWindow};
 use grid_layout::{GRID_MARGIN, GRID_SPACING};
 use library::Library;
-#[cfg(feature = "lan-viewer")]
-use library_store::await_store;
 use library_store::{LibraryStore, start_store_worker};
 use storage::PersistentStore;
 
@@ -176,7 +175,10 @@ fn build_ui(app: &Application) {
     #[cfg(feature = "lan-viewer")]
     {
         let weak = Rc::downgrade(&library);
-        await_store(web_startup, move |result| {
+        glib::spawn_future_local(async move {
+            let result = web_startup
+                .await
+                .unwrap_or_else(|_| Err("Could not start LAN configuration worker.".into()));
             if let Err(error) = result
                 && let Some(library) = weak.upgrade()
             {

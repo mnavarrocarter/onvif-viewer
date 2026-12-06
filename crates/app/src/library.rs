@@ -4,8 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc;
-use std::time::Duration;
 
 use adw::ApplicationWindow;
 use adw::prelude::*;
@@ -13,12 +11,12 @@ use adw::{glib, gtk};
 
 use crate::grid_layout::{GRID_MARGIN, grid_layout, source_ratio};
 use crate::library_store::{
-    LibraryStore, StoreRequest, StoreResult, await_store, failed_operation,
+    Answer, LibraryStore, Reply, StoreRequest, StoreResult, await_store, failed_operation,
 };
 use crate::storage::Source;
 #[cfg(feature = "lan-viewer")]
 use crate::web_controller;
-use crate::{feed, grid_playback, ptz, settings, stream, timer};
+use crate::{feed, grid_playback, ptz, settings, stream};
 
 fn same_source(a: &Source, b: &Source) -> bool {
     a.id == b.id
@@ -52,8 +50,6 @@ pub(crate) struct Tile {
     play: gtk::Button,
     open_feeds: Cell<usize>,
     resume: Cell<bool>,
-    /// Refreshes the play button while the tile plays.
-    play_refresh: timer::SingleTimer,
 }
 
 impl Tile {
@@ -66,22 +62,6 @@ impl Tile {
         });
         self.play
             .set_tooltip_text(Some(if playing { "Stop" } else { "Play" }));
-    }
-
-    fn watch_playback(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        self.play_refresh
-            .start(Duration::from_millis(250), move || {
-                let Some(tile) = weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                tile.update_play_button();
-                if tile.playback.is_playing() {
-                    glib::ControlFlow::Continue
-                } else {
-                    glib::ControlFlow::Break
-                }
-            });
     }
 }
 
@@ -182,12 +162,9 @@ impl Library {
         {
             let web_stopped = self.web.shutdown();
             let hold = gtk::gio::Application::default().map(|app| app.hold());
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                let _hold = &hold;
-                match web_stopped.try_recv() {
-                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    _ => glib::ControlFlow::Break,
-                }
+            glib::spawn_future_local(async move {
+                let _ = web_stopped.await;
+                drop(hold);
             });
         }
         for tile in self.tiles.borrow().values() {
@@ -440,9 +417,14 @@ impl Library {
             play: play.clone(),
             open_feeds: Cell::new(0),
             resume: Cell::new(false),
-            play_refresh: timer::SingleTimer::default(),
         });
 
+        let weak_tile = Rc::downgrade(&tile);
+        tile.playback.connect_stopped(move || {
+            if let Some(tile) = weak_tile.upgrade() {
+                tile.update_play_button();
+            }
+        });
         let weak_tile = Rc::downgrade(&tile);
         play.connect_clicked(move |_| {
             if let Some(tile) = weak_tile.upgrade() {
@@ -450,7 +432,6 @@ impl Library {
                     tile.playback.stop();
                 } else {
                     tile.playback.play();
-                    tile.watch_playback();
                 }
                 tile.update_play_button();
             }
@@ -626,7 +607,6 @@ impl Library {
                         .is_some_and(|current| Rc::ptr_eq(current, &tile));
                     if tile.resume.replace(false) && present && !library.shutting_down.get() {
                         tile.playback.play();
-                        tile.watch_playback();
                     }
                     tile.update_play_button();
                 }
@@ -737,9 +717,9 @@ impl Library {
     /// without leaving the grid, in case the store committed part of it.
     fn mutate(
         self: &Rc<Self>,
-        make_request: impl FnOnce(mpsc::Sender<StoreResult<()>>) -> StoreRequest,
+        make_request: impl FnOnce(Reply<()>) -> StoreRequest,
         success: impl FnOnce(&Rc<Self>) + 'static,
-    ) -> mpsc::Receiver<StoreResult<()>> {
+    ) -> Answer<()> {
         let saved = Rc::clone(self);
         let reloaded = Rc::clone(self);
         self.store.change(
@@ -749,10 +729,7 @@ impl Library {
         )
     }
 
-    pub(crate) fn insert_source(
-        self: &Rc<Self>,
-        source: Source,
-    ) -> mpsc::Receiver<StoreResult<()>> {
+    pub(crate) fn insert_source(self: &Rc<Self>, source: Source) -> Answer<()> {
         let saved = source.clone();
         self.mutate(
             move |tx| StoreRequest::Insert(source, tx),
@@ -763,7 +740,7 @@ impl Library {
         )
     }
 
-    pub(crate) fn save_source(self: &Rc<Self>, source: Source) -> mpsc::Receiver<StoreResult<()>> {
+    pub(crate) fn save_source(self: &Rc<Self>, source: Source) -> Answer<()> {
         if !self
             .sources
             .borrow()
@@ -804,7 +781,7 @@ impl Library {
         )
     }
 
-    pub(crate) fn remove_source(self: &Rc<Self>, id: u64) -> mpsc::Receiver<StoreResult<()>> {
+    pub(crate) fn remove_source(self: &Rc<Self>, id: u64) -> Answer<()> {
         if !self.sources.borrow().iter().any(|item| item.id == id) {
             return failed_operation(
                 "This camera is no longer in the library. Close settings and check the library.",

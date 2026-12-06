@@ -62,24 +62,28 @@ enum Command {
 }
 
 /// A running recording controlled independently from a GTK window.
+/// Dropping it stops the recording, like [`Recording::stop`].
 pub struct Recording {
     commands: Sender<Command>,
-    events: Receiver<Event>,
 }
 
 impl Recording {
-    /// Starts a dedicated GStreamer worker. The stream is not considered active
-    /// until [`Event::Started`] is received.
-    pub fn start(request: Request) -> Result<Self, String> {
+    /// Starts a dedicated GStreamer worker, which calls `on_event` on its
+    /// own thread for each state change: [`Event::Started`] once the stream
+    /// is active, then [`Event::Finished`] or [`Event::Failed`] as its last
+    /// event. `on_event` is dropped after the last event, or without one if
+    /// the worker panics.
+    pub fn start(
+        request: Request,
+        on_event: impl Fn(Event) + Send + 'static,
+    ) -> Result<Self, String> {
         let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
         thread::Builder::new()
             .name("camera-recording".into())
-            .spawn(move || worker(request, commands_rx, events_tx))
+            .spawn(move || worker(request, commands_rx, &on_event))
             .map_err(|error| format!("Could not start the recording worker: {error}"))?;
         Ok(Self {
             commands: commands_tx,
-            events: events_rx,
         })
     }
 
@@ -87,15 +91,10 @@ impl Recording {
     pub fn stop(&self) {
         let _ = self.commands.send(Command::Stop);
     }
-
-    /// Returns the next state change without blocking the caller.
-    pub fn try_event(&self) -> Result<Event, TryRecvError> {
-        self.events.try_recv()
-    }
 }
 
-fn worker(request: Request, commands: Receiver<Command>, events: Sender<Event>) {
-    let _ = events.send(match run(request, commands, &events) {
+fn worker(request: Request, commands: Receiver<Command>, events: &dyn Fn(Event)) {
+    events(match run(request, commands, events) {
         Ok(()) => Event::Finished,
         Err(message) => Event::Failed(message),
     });
@@ -104,7 +103,7 @@ fn worker(request: Request, commands: Receiver<Command>, events: Sender<Event>) 
 fn run(
     request: Request,
     commands: Receiver<Command>,
-    events: &Sender<Event>,
+    events: &dyn Fn(Event),
 ) -> Result<(), String> {
     gst::init().map_err(|_| "Could not initialize GStreamer for recording.".to_owned())?;
     let (pipeline, gate) = build_pipeline(&request, TRACK_SETTLE)?;
@@ -120,7 +119,7 @@ fn record(
     gate: &TrackGate,
     destination: &Path,
     commands: Receiver<Command>,
-    events: &Sender<Event>,
+    events: &dyn Fn(Event),
 ) -> Result<(), String> {
     let result = drive(pipeline, gate, commands, events);
     let _ = pipeline.set_state(gst::State::Null);
@@ -169,7 +168,7 @@ fn drive(
     pipeline: &gst::Pipeline,
     gate: &TrackGate,
     commands: Receiver<Command>,
-    events: &Sender<Event>,
+    events: &dyn Fn(Event),
 ) -> Result<(), Failure> {
     let bus = pipeline
         .bus()
@@ -276,7 +275,7 @@ fn drive(
                         && !announced =>
                 {
                     announced = true;
-                    let _ = events.send(Event::Started);
+                    events(Event::Started);
                 }
                 _ => {}
             }
@@ -653,7 +652,10 @@ mod tests {
         let (events_tx, events_rx) = mpsc::channel();
         let path = path.to_owned();
         let worker = thread::spawn(move || {
-            let result = record(&pipeline, &gate, &path, commands_rx, &events_tx);
+            let events = |event| {
+                let _ = events_tx.send(event);
+            };
+            let result = record(&pipeline, &gate, &path, commands_rx, &events);
             let _ = events_tx.send(match result {
                 Ok(()) => Event::Finished,
                 Err(message) => Event::Failed(message),
@@ -1234,27 +1236,26 @@ mod tests {
         let camera = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mkv");
-        let recording = Recording::start(Request {
-            uri: format!("rtsp://{}/stream", camera.local_addr().unwrap()),
-            username: "user".into(),
-            password: "password".into(),
-            destination: path.clone(),
-        })
+        let (events_tx, events) = mpsc::channel();
+        let recording = Recording::start(
+            Request {
+                uri: format!("rtsp://{}/stream", camera.local_addr().unwrap()),
+                username: "user".into(),
+                password: "password".into(),
+                destination: path.clone(),
+            },
+            move |event| {
+                let _ = events_tx.send(event);
+            },
+        )
         .unwrap();
         // Wait until the recording asked the camera for its stream.
         let (_connection, _) = camera.accept().unwrap();
         recording.stop();
         let stopped = Instant::now();
-        let event = loop {
-            match recording.try_event() {
-                Ok(event) => break event,
-                Err(TryRecvError::Empty) => {
-                    assert!(stopped.elapsed() < Duration::from_secs(5), "stop hung");
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(TryRecvError::Disconnected) => panic!("the worker ended silently"),
-            }
-        };
+        let event = events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop hung, or the worker ended silently");
         assert_eq!(event, Event::Failed(NOTHING_RECORDED.into()));
         assert!(
             stopped.elapsed() < Duration::from_secs(2),

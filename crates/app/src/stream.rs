@@ -1,13 +1,14 @@
 //! Connecting to a camera and playing its stream, shared by the grid tiles
 //! and the camera windows.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::cell::Cell;
+use std::rc::Rc;
 
-use adw::gtk;
 use adw::prelude::*;
+use adw::{glib, gtk};
 use gst::prelude::*;
 use gstreamer as gst;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::reconnect::StartError;
 use crate::storage::Source;
@@ -78,44 +79,41 @@ pub(crate) enum Connection {
     Failed(String),
 }
 
-/// A connection to a camera, made on a worker thread. Dropping it cancels
-/// the attempt.
+/// A connection to a camera, made on a worker thread. Dropping it before
+/// its outcome is reported cancels the attempt, and the outcome is never
+/// reported.
 pub(crate) struct Connecting {
     cancel: watch::Sender<bool>,
-    responses: Receiver<Connection>,
-}
-
-impl Connecting {
-    /// The outcome, once the worker has one.
-    pub(crate) fn try_result(&self) -> Option<Connection> {
-        match self.responses.try_recv() {
-            Ok(connection) => Some(connection),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Connection::Failed(
-                "Camera connection ended unexpectedly.".into(),
-            )),
-        }
-    }
+    task: Option<glib::JoinHandle<()>>,
+    /// The outcome is being reported, so the task must not be aborted.
+    reported: Rc<Cell<bool>>,
 }
 
 impl Drop for Connecting {
     fn drop(&mut self) {
         let _ = self.cancel.send(true);
+        if let Some(task) = self.task.take()
+            && !self.reported.get()
+        {
+            task.abort();
+        }
     }
 }
 
 /// Connects to `source`'s camera on a new thread and asks it for the stream
-/// of the profile `choice` picks. Fails only if the thread cannot start.
+/// of the profile `choice` picks. `done` gets the outcome on the main loop.
+/// Fails only if the thread cannot start.
 pub(crate) fn connect(
     source: &Source,
     choice: ProfileChoice,
     thread_name: &str,
+    done: impl FnOnce(Connection) + 'static,
 ) -> std::io::Result<Connecting> {
     let address = source.address.clone();
     let username = source.username.clone();
     let password = source.password.clone();
     let (cancel, mut cancelled) = watch::channel(false);
-    let (response_tx, responses) = mpsc::channel();
+    let (response_tx, response) = oneshot::channel();
     std::thread::Builder::new()
         .name(thread_name.into())
         .spawn(move || {
@@ -163,7 +161,20 @@ pub(crate) fn connect(
                 });
             });
         })?;
-    Ok(Connecting { cancel, responses })
+    let reported = Rc::new(Cell::new(false));
+    let reporting = Rc::clone(&reported);
+    let task = glib::spawn_future_local(async move {
+        let connection = response
+            .await
+            .unwrap_or_else(|_| Connection::Failed("Camera connection ended unexpectedly.".into()));
+        reporting.set(true);
+        done(connection);
+    });
+    Ok(Connecting {
+        cancel,
+        task: Some(task),
+        reported,
+    })
 }
 
 /// How a new player starts.
@@ -377,15 +388,43 @@ mod tests {
             needs_credentials: false,
             invalid_address: false,
         };
-        let connecting = connect(&source, ProfileChoice::Lowest, "test-camera").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let result = loop {
-            if let Some(result) = connecting.try_result() {
-                break result;
+        crate::testing::with_main_context(|context| {
+            let result = Rc::new(Cell::new(None));
+            let slot = Rc::clone(&result);
+            let _connecting = connect(&source, ProfileChoice::Lowest, "test-camera", move |c| {
+                slot.set(Some(matches!(c, Connection::Failed(_))));
+            })
+            .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while result.get().is_none() {
+                assert!(std::time::Instant::now() < deadline, "no answer");
+                context.iteration(true);
             }
-            assert!(std::time::Instant::now() < deadline, "no answer");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        assert!(matches!(result, Connection::Failed(_)));
+            assert_eq!(result.get(), Some(true));
+
+            // A cancelled attempt is never reported.
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let silent_source = Source {
+                address: format!("http://{}", silent.local_addr().unwrap()),
+                ..source
+            };
+            let reported = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&reported);
+            let connecting = connect(
+                &silent_source,
+                ProfileChoice::Lowest,
+                "test-camera",
+                move |_| flag.set(true),
+            )
+            .unwrap();
+            let _connection = silent.accept().unwrap();
+            drop(connecting);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < until {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!reported.get(), "a cancelled connection was reported");
+        });
     }
 }

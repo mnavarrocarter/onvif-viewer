@@ -6,19 +6,25 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
 
 use adw::glib;
+use tokio::sync::oneshot;
 
 use crate::storage::{Source, SourceStore, StorageError};
 
 pub(crate) type StoreResult<T> = Result<T, String>;
 
+/// Where the worker sends its answer.
+pub(crate) type Reply<T> = oneshot::Sender<StoreResult<T>>;
+
+/// A pending answer, which [`await_store`] waits for.
+pub(crate) type Answer<T> = oneshot::Receiver<StoreResult<T>>;
+
 pub(crate) enum StoreRequest {
-    Load(mpsc::Sender<StoreResult<Vec<Source>>>),
-    Insert(Source, mpsc::Sender<StoreResult<()>>),
-    Update(Source, mpsc::Sender<StoreResult<()>>),
-    Remove(u64, mpsc::Sender<StoreResult<()>>),
+    Load(Reply<Vec<Source>>),
+    Insert(Source, Reply<()>),
+    Update(Source, Reply<()>),
+    Remove(u64, Reply<()>),
 }
 
 const UNAVAILABLE: &str = "Camera library is not available. Retry loading it.";
@@ -76,27 +82,20 @@ where
     Some(tx)
 }
 
-/// Calls `callback` on the main loop with the worker's answer.
+/// Calls `callback` on the main loop once the worker answers.
 pub(crate) fn await_store<T: 'static>(
-    rx: mpsc::Receiver<StoreResult<T>>,
+    answer: Answer<T>,
     callback: impl FnOnce(StoreResult<T>) + 'static,
 ) {
-    let mut callback = Some(callback);
-    glib::timeout_add_local(Duration::from_millis(50), move || {
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            Err(mpsc::TryRecvError::Disconnected) => Err(
-                "Camera library worker stopped. Restart the application and try again.".to_owned(),
-            ),
-        };
-        callback.take().unwrap()(result);
-        glib::ControlFlow::Break
+    glib::spawn_future_local(async move {
+        callback(answer.await.unwrap_or_else(|_| {
+            Err("Camera library worker stopped. Restart the application and try again.".to_owned())
+        }));
     });
 }
 
-pub(crate) fn failed_operation(message: &str) -> mpsc::Receiver<StoreResult<()>> {
-    let (tx, rx) = mpsc::channel();
+pub(crate) fn failed_operation(message: &str) -> Answer<()> {
+    let (tx, rx) = oneshot::channel();
     let _ = tx.send(Err(message.to_owned()));
     rx
 }
@@ -150,7 +149,7 @@ impl LibraryStore {
             done(Err(ALREADY_LOADING.to_owned()));
             return;
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         if let Some(worker) = &self.worker {
             let _ = worker.send(StoreRequest::Load(tx));
         }
@@ -169,10 +168,10 @@ impl LibraryStore {
     /// reported only after that; no other change starts in the meantime.
     pub(crate) fn change(
         self: &Rc<Self>,
-        make_request: impl FnOnce(mpsc::Sender<StoreResult<()>>) -> StoreRequest,
+        make_request: impl FnOnce(Reply<()>) -> StoreRequest,
         saved: impl FnOnce() + 'static,
         reloaded: impl FnOnce(Vec<Source>) + 'static,
-    ) -> mpsc::Receiver<StoreResult<()>> {
+    ) -> Answer<()> {
         if !self.ready.get() {
             return failed_operation(
                 "Camera library is unavailable. Retry loading it; if a dialog is open, close it first.",
@@ -181,11 +180,11 @@ impl LibraryStore {
         if self.busy.replace(true) {
             return failed_operation("Wait for the camera change to finish, then try again.");
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         if let Some(worker) = &self.worker {
             let _ = worker.send(make_request(tx));
         }
-        let (done, result) = mpsc::channel();
+        let (done, result) = oneshot::channel();
         let store = Rc::clone(self);
         await_store(rx, move |outcome| match outcome {
             Ok(()) => {
@@ -213,10 +212,11 @@ impl LibraryStore {
 mod tests {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use super::*;
     use crate::storage::MemoryStore;
-    use crate::timer::with_main_context;
+    use crate::testing::with_main_context;
 
     /// What the test store does next.
     #[derive(Default)]
@@ -306,23 +306,19 @@ mod tests {
     }
 
     /// Runs the main loop until `rx` has an answer.
-    fn wait<T>(context: &glib::MainContext, rx: &mpsc::Receiver<T>) -> T {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(value) = rx.try_recv() {
-                return value;
-            }
-            assert!(std::time::Instant::now() < deadline, "no answer");
-            context.iteration(true);
-        }
+    fn wait<T>(context: &glib::MainContext, rx: oneshot::Receiver<T>) -> T {
+        context
+            .block_on(glib::future_with_timeout(Duration::from_secs(10), rx))
+            .expect("no answer")
+            .expect("no answer")
     }
 
     /// Loads the library and waits for the ids of its cameras. Sources hold
     /// passwords, so they are compared by id.
     fn load(context: &glib::MainContext, store: &Rc<LibraryStore>) -> StoreResult<Vec<u64>> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         store.load(move |result| tx.send(result.map(|sources| ids(&sources))).unwrap());
-        wait(context, &rx)
+        wait(context, rx)
     }
 
     fn ids(sources: &[Source]) -> Vec<u64> {
@@ -334,32 +330,32 @@ mod tests {
         let faults = Shared::default();
         faults.lock().unwrap().open = true;
         let worker = worker(&faults);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         worker.send(StoreRequest::Load(tx)).unwrap();
         assert_eq!(
-            rx.recv().unwrap().map(|s| ids(&s)),
+            rx.blocking_recv().unwrap().map(|s| ids(&s)),
             Err("open failed".into())
         );
         for request in [
             StoreRequest::Insert as fn(Source, _) -> StoreRequest,
             StoreRequest::Update,
         ] {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = oneshot::channel();
             worker.send(request(camera(1), tx)).unwrap();
-            assert_eq!(rx.recv().unwrap().unwrap_err(), UNAVAILABLE);
+            assert_eq!(rx.blocking_recv().unwrap().unwrap_err(), UNAVAILABLE);
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         worker.send(StoreRequest::Remove(1, tx)).unwrap();
-        assert_eq!(rx.recv().unwrap().unwrap_err(), UNAVAILABLE);
+        assert_eq!(rx.blocking_recv().unwrap().unwrap_err(), UNAVAILABLE);
 
         // The next load tries to open the store again.
         faults.lock().unwrap().open = false;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         worker.send(StoreRequest::Load(tx)).unwrap();
-        assert_eq!(rx.recv().unwrap().map(|s| ids(&s)), Ok(Vec::new()));
-        let (tx, rx) = mpsc::channel();
+        assert_eq!(rx.blocking_recv().unwrap().map(|s| ids(&s)), Ok(Vec::new()));
+        let (tx, rx) = oneshot::channel();
         worker.send(StoreRequest::Insert(camera(1), tx)).unwrap();
-        assert_eq!(rx.recv().unwrap(), Ok(()));
+        assert_eq!(rx.blocking_recv().unwrap(), Ok(()));
         assert_eq!(
             faults.lock().unwrap().requests,
             ["open", "open", "list", "insert"]
@@ -380,7 +376,7 @@ mod tests {
                 || panic!("saved before loading"),
                 |_| panic!("reloaded before loading"),
             );
-            assert!(wait(context, &refused).unwrap_err().contains("unavailable"));
+            assert!(wait(context, refused).unwrap_err().contains("unavailable"));
             assert!(!store.can_change());
 
             // A failed load leaves it unavailable, and loading again retries.
@@ -391,13 +387,13 @@ mod tests {
             assert!(store.can_change());
 
             // A second load while one runs is refused without a request.
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = oneshot::channel();
             store.load(move |result| tx.send(result.is_ok()).unwrap());
-            let (again_tx, again) = mpsc::channel();
+            let (again_tx, mut again) = oneshot::channel();
             store.load(move |result| again_tx.send(result.map(|s| ids(&s))).unwrap());
             assert_eq!(again.try_recv().unwrap(), Err(ALREADY_LOADING.into()));
             assert!(!store.can_change(), "changes are allowed while loading");
-            assert!(wait(context, &rx));
+            assert!(wait(context, rx));
 
             // A successful change.
             let saved = Rc::new(Cell::new(false));
@@ -413,8 +409,8 @@ mod tests {
                 || panic!("saved a second change"),
                 |_| panic!("reloaded for a second change"),
             );
-            assert!(wait(context, &second).unwrap_err().contains("Wait"));
-            assert_eq!(wait(context, &first), Ok(()));
+            assert!(wait(context, second).unwrap_err().contains("Wait"));
+            assert_eq!(wait(context, first), Ok(()));
             assert!(saved.get() && store.can_change());
 
             // A failed change that the store still committed is reported
@@ -422,7 +418,7 @@ mod tests {
             faults.lock().unwrap().save = true;
             let reloaded = Rc::new(RefCell::new(None));
             let slot = Rc::clone(&reloaded);
-            let failed = store.change(
+            let mut failed = store.change(
                 |tx| StoreRequest::Insert(camera(2), tx),
                 || panic!("saved a failed change"),
                 move |sources| *slot.borrow_mut() = Some(ids(&sources)),
@@ -448,7 +444,7 @@ mod tests {
                 || panic!("saved a failed change"),
                 |_| panic!("reloaded from a failed list"),
             );
-            assert_eq!(wait(context, &failed).unwrap_err(), "remove failed");
+            assert_eq!(wait(context, failed).unwrap_err(), "remove failed");
             assert!(store.can_change());
             assert_eq!(
                 faults.lock().unwrap().requests,

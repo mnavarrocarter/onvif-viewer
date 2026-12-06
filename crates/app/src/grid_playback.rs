@@ -87,6 +87,8 @@ pub struct GridPlayback {
     picture: gtk::Picture,
     status: gtk::Label,
     capture: Rc<Capture>,
+    /// Called when the tile stops playing by itself.
+    on_stopped: RefCell<Option<Box<dyn Fn()>>>,
     state: RefCell<State>,
 }
 
@@ -127,6 +129,7 @@ impl GridPlayback {
             picture,
             status,
             capture,
+            on_stopped: RefCell::new(None),
             state: RefCell::new(State {
                 playing: false,
                 retry_at: None,
@@ -144,6 +147,12 @@ impl GridPlayback {
 
     pub fn widget(&self) -> gtk::Widget {
         self.widget.clone().upcast()
+    }
+
+    /// Calls `on_stopped` whenever the tile stops playing by itself, after
+    /// a failure that retrying cannot fix.
+    pub fn connect_stopped(&self, on_stopped: impl Fn() + 'static) {
+        *self.on_stopped.borrow_mut() = Some(Box::new(on_stopped));
     }
 
     pub fn snapshot_button(&self) -> &gtk::Button {
@@ -253,7 +262,7 @@ impl GridPlayback {
         }
     }
 
-    pub fn update_source(&self, source: Source) {
+    pub fn update_source(self: &Rc<Self>, source: Source) {
         let reconnect = {
             let current = self.source.borrow();
             let current_profile = stream::lowest_resolution_profile(&current.profiles)
@@ -297,6 +306,9 @@ impl GridPlayback {
         drop(state);
         self.status.set_text(message);
         self.status.set_visible(true);
+        if let Some(on_stopped) = &*self.on_stopped.borrow() {
+            on_stopped();
+        }
     }
 
     /// Closes a stream that ended or failed and reconnects it later, as long
@@ -313,11 +325,17 @@ impl GridPlayback {
         self.status.set_visible(true);
     }
 
-    fn connect_camera(&self) -> bool {
+    fn connect_camera(self: &Rc<Self>) -> bool {
+        let weak = Rc::downgrade(self);
         let connecting = stream::connect(
             &self.source.borrow(),
             ProfileChoice::Lowest,
             "onvif-grid-camera",
+            move |connection| {
+                if let Some(playback) = weak.upgrade() {
+                    playback.connected(connection);
+                }
+            },
         );
         let Ok(connecting) = connecting else {
             self.fail("Could not start the camera connection worker.");
@@ -330,6 +348,18 @@ impl GridPlayback {
         self.status.set_text("Connecting to camera…");
         self.status.set_visible(true);
         true
+    }
+
+    fn connected(&self, connection: Connection) {
+        self.state.borrow_mut().connecting = None;
+        match connection {
+            Connection::Stream { uri, .. } => match self.start_player(&uri) {
+                Ok(()) => self.status.set_visible(false),
+                Err(error) if error.retry => self.retry_later(error.message),
+                Err(error) => self.fail(error.message),
+            },
+            Connection::Failed(message) => self.retry_later(&message),
+        }
     }
 
     fn start_player(&self, uri: &str) -> Result<(), StartError> {
@@ -348,27 +378,12 @@ impl GridPlayback {
         Ok(())
     }
 
-    fn poll(&self) -> glib::ControlFlow {
+    /// Watches the stream's bus, and pauses or reconnects the stream when
+    /// it is due.
+    fn poll(self: &Rc<Self>) -> glib::ControlFlow {
         if !self.is_playing() {
             self.state.borrow_mut().poll_source = None;
             return glib::ControlFlow::Break;
-        }
-        let response = self
-            .state
-            .borrow()
-            .connecting
-            .as_ref()
-            .and_then(Connecting::try_result);
-        if let Some(response) = response {
-            self.state.borrow_mut().connecting = None;
-            match response {
-                Connection::Stream { uri, .. } => match self.start_player(&uri) {
-                    Ok(()) => self.status.set_visible(false),
-                    Err(error) if error.retry => self.retry_later(error.message),
-                    Err(error) => self.fail(error.message),
-                },
-                Connection::Failed(message) => self.retry_later(&message),
-            }
         }
         let player = self.state.borrow().player.clone();
         if let Some(bus) = player.as_ref().and_then(|player| player.bus()) {

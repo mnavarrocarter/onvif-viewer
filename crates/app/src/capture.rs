@@ -5,15 +5,14 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
 
 use adw::prelude::*;
 use adw::{glib, gtk};
 use gstreamer as gst;
+use tokio::sync::oneshot;
 
+use crate::recorder::Recorder;
 use crate::storage::Source;
-use crate::timer::SingleTimer;
 
 /// The stream that is playing, which snapshots and recordings capture.
 struct Stream {
@@ -29,12 +28,13 @@ struct State {
     username: String,
     password: String,
     stream: Option<Stream>,
-    snapshot_response: Option<Receiver<Result<Vec<u8>, &'static str>>>,
+    /// A frame is being encoded for a snapshot.
+    snapshot_encoding: bool,
     snapshot_dialog: Option<gtk::FileChooserNative>,
     snapshot_save: Option<gtk::gio::Cancellable>,
     /// Changes when a snapshot is cancelled, so its late steps are ignored.
     snapshot_generation: u64,
-    recording: Option<recording::Recording>,
+    recording: Option<Rc<Recorder>>,
     recording_dialog: Option<gtk::FileChooserNative>,
     recording_starting: bool,
     recording_stopping: bool,
@@ -43,9 +43,7 @@ struct State {
 
 impl State {
     fn snapshot_busy(&self) -> bool {
-        self.snapshot_response.is_some()
-            || self.snapshot_dialog.is_some()
-            || self.snapshot_save.is_some()
+        self.snapshot_encoding || self.snapshot_dialog.is_some() || self.snapshot_save.is_some()
     }
 }
 
@@ -55,8 +53,6 @@ pub(crate) struct Capture {
     record_button: gtk::Button,
     /// The window that dialogs belong to.
     window: Box<dyn Fn() -> Option<gtk::Window>>,
-    /// Collects the workers' results while any are awaited.
-    poll: SingleTimer,
     state: RefCell<State>,
 }
 
@@ -80,7 +76,6 @@ impl Capture {
             snapshot_button,
             record_button,
             window: Box::new(window),
-            poll: SingleTimer::default(),
             state: RefCell::default(),
         });
         capture.set_camera(source);
@@ -125,27 +120,6 @@ impl Capture {
             uri: uri.to_owned(),
         });
         self.update_buttons();
-    }
-
-    /// Whether a snapshot or recording waits for its worker.
-    fn is_waiting(&self) -> bool {
-        let state = self.state.borrow();
-        state.snapshot_response.is_some() || state.recording.is_some()
-    }
-
-    fn ensure_poll(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        self.poll.start(Duration::from_millis(100), move || {
-            let Some(capture) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            capture.collect();
-            if capture.is_waiting() {
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
     }
 
     fn error(&self, title: &str, message: &str) {
@@ -195,7 +169,7 @@ impl Capture {
             };
             stream.player.clone()
         };
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         if std::thread::Builder::new()
             .name("snapshot-encoder".into())
             .spawn(move || {
@@ -209,9 +183,35 @@ impl Capture {
             );
             return;
         }
-        self.state.borrow_mut().snapshot_response = Some(rx);
-        self.ensure_poll();
+        let generation = {
+            let mut state = self.state.borrow_mut();
+            state.snapshot_encoding = true;
+            state.snapshot_generation
+        };
         self.update_buttons();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = rx.await;
+            let Some(capture) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = capture.state.borrow_mut();
+                if state.closed || state.snapshot_generation != generation {
+                    return;
+                }
+                state.snapshot_encoding = false;
+            }
+            match result {
+                Ok(Ok(bytes)) => capture.save_snapshot(bytes),
+                Ok(Err(error)) => capture.error("Could not capture snapshot", error),
+                Err(_) => capture.error(
+                    "Could not capture snapshot",
+                    "The snapshot worker ended unexpectedly.",
+                ),
+            }
+            capture.update_buttons();
+        });
     }
 
     fn save_snapshot(self: &Rc<Self>, bytes: Vec<u8>) {
@@ -289,7 +289,7 @@ impl Capture {
         let (dialog, save) = {
             let mut state = self.state.borrow_mut();
             state.snapshot_generation = state.snapshot_generation.wrapping_add(1);
-            state.snapshot_response = None;
+            state.snapshot_encoding = false;
             (state.snapshot_dialog.take(), state.snapshot_save.take())
         };
         if let Some(dialog) = dialog {
@@ -383,64 +383,32 @@ impl Capture {
                 destination,
             }
         };
-        match recording::Recording::start(request) {
+        let weak = Rc::downgrade(self);
+        let started = Recorder::start(request, move |event| {
+            if let Some(capture) = weak.upgrade() {
+                capture.recording_event(event);
+            }
+        });
+        match started {
             Ok(recorder) => {
                 let mut state = self.state.borrow_mut();
                 state.recording = Some(recorder);
                 state.recording_starting = true;
-                drop(state);
-                self.ensure_poll();
             }
             Err(error) => self.error("Could not record camera feed", &error),
         }
         self.update_buttons();
     }
 
-    /// Collects the snapshot and recording workers' results.
-    fn collect(self: &Rc<Self>) {
-        let snapshot = self
-            .state
-            .borrow()
-            .snapshot_response
-            .as_ref()
-            .map(Receiver::try_recv);
-        match snapshot {
-            Some(Ok(result)) => {
-                self.state.borrow_mut().snapshot_response = None;
-                match result {
-                    Ok(bytes) => self.save_snapshot(bytes),
-                    Err(error) => self.error("Could not capture snapshot", error),
-                }
-                self.update_buttons();
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.state.borrow_mut().snapshot_response = None;
-                self.update_buttons();
-                self.error(
-                    "Could not capture snapshot",
-                    "The snapshot worker ended unexpectedly.",
-                );
-            }
-            Some(Err(TryRecvError::Empty)) | None => {}
-        }
-        let event = self
-            .state
-            .borrow()
-            .recording
-            .as_ref()
-            .map(|recorder| recorder.try_event());
+    fn recording_event(&self, event: recording::Event) {
         let failure = match event {
-            Some(Ok(recording::Event::Started)) => {
+            recording::Event::Started => {
                 self.state.borrow_mut().recording_starting = false;
                 self.update_buttons();
                 return;
             }
-            Some(Ok(recording::Event::Finished)) => None,
-            Some(Ok(recording::Event::Failed(error))) => Some(error),
-            Some(Err(TryRecvError::Disconnected)) => {
-                Some("The recording worker ended unexpectedly.".to_owned())
-            }
-            Some(Err(TryRecvError::Empty)) | None => return,
+            recording::Event::Finished => None,
+            recording::Event::Failed(error) => Some(error),
         };
         let mut state = self.state.borrow_mut();
         state.recording = None;
@@ -470,9 +438,19 @@ impl Capture {
             dialog.hide();
         }
         if let Some(recorder) = recorder {
-            crate::finalize::finish_in_background(recorder, report_to);
+            recorder.finish_in_background(report_to);
         }
         self.update_buttons();
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Views close their captures; a recording left behind is still
+        // finalized.
+        if let Some(recorder) = self.state.get_mut().recording.take() {
+            recorder.finish_in_background(None);
+        }
     }
 }
 

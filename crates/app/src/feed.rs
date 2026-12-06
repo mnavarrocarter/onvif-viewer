@@ -135,7 +135,7 @@ impl Ui {
     }
 
     /// Reconnects at once, as when the user presses Retry.
-    fn retry_now(&self) {
+    fn retry_now(self: &Rc<Self>) {
         self.capture.cancel_snapshot();
         let mut state = self.state.borrow_mut();
         if state.closed {
@@ -153,10 +153,21 @@ impl Ui {
         self.connect_camera();
     }
 
-    fn connect_camera(&self) {
+    fn connect_camera(self: &Rc<Self>) {
         self.retry.set_visible(false);
         let choice = ProfileChoice::Selected(self.source.borrow().selected_profile.clone());
-        let Ok(connecting) = stream::connect(&self.source.borrow(), choice, "onvif-camera") else {
+        let weak = Rc::downgrade(self);
+        let connecting = stream::connect(
+            &self.source.borrow(),
+            choice,
+            "onvif-camera",
+            move |connection| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.connected(connection);
+                }
+            },
+        );
+        let Ok(connecting) = connecting else {
             self.status
                 .set_text("Could not start the camera connection worker.");
             self.retry.set_visible(true);
@@ -164,6 +175,28 @@ impl Ui {
         };
         self.state.borrow_mut().connecting = Some(connecting);
         self.status.set_text("Connecting to camera…");
+    }
+
+    fn connected(&self, connection: Connection) {
+        if self.state.borrow().closed {
+            return;
+        }
+        self.state.borrow_mut().connecting = None;
+        match connection {
+            Connection::Stream { uri, profile } => {
+                self.title
+                    .set_subtitle(&subtitle(&self.source.borrow().model, &profile));
+                match self.start_player(&uri) {
+                    Ok(()) => self.status.set_visible(false),
+                    Err(error) if error.retry => self.retry_later(error.message),
+                    Err(error) => {
+                        self.status.set_text(error.message);
+                        self.retry.set_visible(true);
+                    }
+                }
+            }
+            Connection::Failed(message) => self.retry_later(&message),
+        }
     }
 
     fn start_player(&self, uri: &str) -> Result<(), StartError> {
@@ -179,33 +212,11 @@ impl Ui {
         Ok(())
     }
 
+    /// Watches the stream's bus and the dropped-packet indicator, and
+    /// reconnects the stream when it is due.
     fn poll(self: &Rc<Self>) -> glib::ControlFlow {
         if self.state.borrow().closed {
             return glib::ControlFlow::Break;
-        }
-        let response = self
-            .state
-            .borrow()
-            .connecting
-            .as_ref()
-            .and_then(Connecting::try_result);
-        if let Some(response) = response {
-            self.state.borrow_mut().connecting = None;
-            match response {
-                Connection::Stream { uri, profile } => {
-                    self.title
-                        .set_subtitle(&subtitle(&self.source.borrow().model, &profile));
-                    match self.start_player(&uri) {
-                        Ok(()) => self.status.set_visible(false),
-                        Err(error) if error.retry => self.retry_later(error.message),
-                        Err(error) => {
-                            self.status.set_text(error.message);
-                            self.retry.set_visible(true);
-                        }
-                    }
-                }
-                Connection::Failed(message) => self.retry_later(&message),
-            }
         }
         let now = Instant::now();
         let mut failed = false;

@@ -3,12 +3,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::mpsc;
-use std::time::Duration;
 
 use adw::prelude::*;
 use adw::{glib, gtk};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::library::Library;
 use crate::library_store::await_store;
@@ -126,7 +124,7 @@ pub(crate) fn add_camera(library: &Rc<Library>) {
         let username = ui.username.text().to_string();
         let password = ui.password.text().to_string();
         let (cancel, mut cancel_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         let worker_address = address.clone();
         let worker_username = username.clone();
         let worker_password = password.clone();
@@ -162,75 +160,70 @@ pub(crate) fn add_camera(library: &Rc<Library>) {
         ui.spinner.start();
         let weak_ui = Rc::downgrade(&ui);
         let library = Rc::clone(&library);
-        glib::timeout_add_local(Duration::from_millis(100), move || {
-            let Some(ui) = weak_ui.upgrade() else { return glib::ControlFlow::Break };
-            if ui.closed.get() { return glib::ControlFlow::Break; }
-            match rx.try_recv() {
-                Ok(Ok((device_name, model, serial, profiles))) => {
-                    let id = if let Some(id) = ui.reserved_id.get() {
-                        id
-                    } else if let Some(id) = library.next_id.get() {
-                        library.next_id.set(id.checked_add(1));
-                        ui.reserved_id.set(Some(id));
-                        id
-                    } else {
-                        ui.show_error("No more camera IDs are available.");
-                        return glib::ControlFlow::Break;
-                    };
-                    ui.cancel.borrow_mut().take();
-                    ui.status.set_text("Saving camera library…");
-                    let source = Source {
-                        id,
-                        name: if name.is_empty() {
-                            if device_name.is_empty() { "Camera".to_owned() } else { device_name }
-                        } else { name.clone() },
-                        address: address.clone(),
-                        username: username.clone(),
-                        password: password.clone(),
-                        model: model.clone(),
-                        serial: serial.clone(),
-                        selected_profile: Source::default_profile(&profiles),
-                        profiles: profiles.clone(),
-                        needs_credentials: false,
-                        invalid_address: false,
-                    };
-                    let exists = library.sources.borrow().iter().any(|item| item.id == id);
-                    let result = if exists {
-                        library.save_source(source)
-                    } else {
-                        library.insert_source(source)
-                    };
-                    let weak_ui = Rc::downgrade(&ui);
-                    await_store(result, move |outcome| {
-                        let Some(ui) = weak_ui.upgrade() else { return };
-                        if ui.closed.get() { return; }
-                        match outcome {
-                            Ok(()) => ui.window.close(),
-                            Err(error) => ui.show_error(&error),
-                        }
-                    });
-                    glib::ControlFlow::Break
-                }
-                Ok(Err(error)) => {
-                    ui.show_error(&error);
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    ui.show_error("Camera connection ended unexpectedly. Try again.");
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        glib::spawn_future_local(async move {
+            let result = rx.await;
+            let Some(ui) = weak_ui.upgrade() else { return };
+            if ui.closed.get() {
+                return;
             }
+            let (device_name, model, serial, profiles) = match result {
+                Ok(Ok(camera)) => camera,
+                Ok(Err(error)) => return ui.show_error(&error),
+                Err(_) => return ui.show_error("Camera connection ended unexpectedly. Try again."),
+            };
+            let id = if let Some(id) = ui.reserved_id.get() {
+                id
+            } else if let Some(id) = library.next_id.get() {
+                library.next_id.set(id.checked_add(1));
+                ui.reserved_id.set(Some(id));
+                id
+            } else {
+                return ui.show_error("No more camera IDs are available.");
+            };
+            ui.cancel.borrow_mut().take();
+            ui.status.set_text("Saving camera library…");
+            let source = Source {
+                id,
+                name: if !name.is_empty() {
+                    name
+                } else if !device_name.is_empty() {
+                    device_name
+                } else {
+                    "Camera".to_owned()
+                },
+                address,
+                username,
+                password,
+                model,
+                serial,
+                selected_profile: Source::default_profile(&profiles),
+                profiles,
+                needs_credentials: false,
+                invalid_address: false,
+            };
+            let exists = library.sources.borrow().iter().any(|item| item.id == id);
+            let result = if exists {
+                library.save_source(source)
+            } else {
+                library.insert_source(source)
+            };
+            let weak_ui = Rc::downgrade(&ui);
+            await_store(result, move |outcome| {
+                let Some(ui) = weak_ui.upgrade() else { return };
+                if ui.closed.get() {
+                    return;
+                }
+                match outcome {
+                    Ok(()) => ui.window.close(),
+                    Err(error) => ui.show_error(&error),
+                }
+            });
         });
     });
-    // The timeout owns the dialog while it is open; closing always stops it.
-    let keep_alive = Rc::clone(&ui);
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        if keep_alive.closed.get() {
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
-        }
+    // The window owns the dialog until it is destroyed.
+    let keep_alive = RefCell::new(Some(Rc::clone(&ui)));
+    ui.window.connect_destroy(move |_| {
+        keep_alive.take();
     });
     ui.window.present();
 }
