@@ -47,18 +47,32 @@ impl Drop for SingleTimer {
     }
 }
 
+/// Runs `test` while owning the default main context, which main-loop timers
+/// use. Only one thread can own it, so tests that need it take turns.
+#[cfg(test)]
+pub(crate) fn with_main_context<R>(test: impl FnOnce(&glib::MainContext) -> R) -> R {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let context = glib::MainContext::default();
+    let _owner = context.acquire().unwrap();
+    test(&context)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
     use super::*;
 
-    // Main-loop timers run on the default main context, which only one
-    // thread can own; both checks share one test for that reason.
+    // Both checks share one test, as they share the main context.
     #[test]
     fn runs_one_timer_at_a_time_and_stops_when_dropped() {
-        let context = glib::MainContext::default();
-        let _owner = context.acquire().unwrap();
+        with_main_context(runs_one_timer_at_a_time);
+    }
+
+    fn runs_one_timer_at_a_time(context: &glib::MainContext) {
         let counter = |count: &Rc<Cell<u32>>| {
             let count = Rc::clone(count);
             move || {
