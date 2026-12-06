@@ -7,13 +7,20 @@ let tiles = [];
 let refreshGeneration = 0;
 // A 'disconnected' WebRTC connection often recovers by itself.
 const DISCONNECT_GRACE_MS = 5000;
+// Restarts after the server ends a session: 1 s, 2 s, 4 s… up to 30 s, five times.
+const MAX_RESTARTS = 5;
+const MAX_RESTART_DELAY_MS = 30000;
+// A session that played this long counts as healthy: restarts start over.
+const STABLE_SESSION_MS = 30000;
 
 async function request(url, options = {}) {
   const response = await fetch(url, { credentials: 'same-origin', ...options });
   if (!response.ok) {
     const contentType = response.headers.get('content-type') || '';
     const detail = contentType.includes('application/json') ? (await response.json().catch(() => ({}))).error : '';
-    throw new Error(`${response.status} ${response.statusText}${detail ? `: ${detail}` : ''}`);
+    const error = new Error(`${response.status} ${response.statusText}${detail ? `: ${detail}` : ''}`);
+    error.status = response.status;
+    throw error;
   }
   if (response.status === 204) return null;
   const text = await response.text();
@@ -29,6 +36,10 @@ function jsonPost(url, body, keepalive = false) {
 
 function deleteSession(id, keepalive = false) {
   return request(`/api/session/${encodeURIComponent(id)}`, { method: 'DELETE', keepalive });
+}
+
+function sendHeartbeat(id) {
+  return jsonPost(`/api/session/${encodeURIComponent(id)}/heartbeat`, {});
 }
 
 function element(tag, className, text) {
@@ -105,6 +116,7 @@ function cameraTile(camera) {
   let generation = 0;
   let held = null;
   let disposed = false;
+  let restartTimer = null;
 
   function setStatus(text, error = false) {
     status.textContent = text;
@@ -113,7 +125,8 @@ function cameraTile(camera) {
   }
   function selectedProfile() { return camera.profiles.find(profile => profile.token === profiles.value); }
   function update() {
-    const active = current !== null;
+    // Waiting to restart counts as playing: Stop cancels the restart.
+    const active = current !== null || restartTimer !== null;
     play.textContent = active ? 'Stop' : 'Play';
     play.classList.toggle('is-active', active);
     play.disabled = !camera.profiles.length;
@@ -186,6 +199,8 @@ function cameraTile(camera) {
   // `keepalive` means the page is going away.
   function stop(keepalive = false) {
     ++generation;
+    clearTimeout(restartTimer);
+    restartTimer = null;
     const session = current;
     release(keepalive);
     current = null;
@@ -206,9 +221,45 @@ function cameraTile(camera) {
     }
     if (!disposed) { setStatus('Stopped'); update(); }
   }
-  async function start() {
+  // Ends the current session and starts a new one after a delay that grows with
+  // each attempt. `restarts` counts the attempts so far.
+  function restart(restarts, reason) {
+    stop();
+    if (restarts >= MAX_RESTARTS) {
+      setStatus(`${reason}. Press Play to try again.`, true);
+      return;
+    }
+    const delay = Math.min(1000 * 2 ** restarts, MAX_RESTART_DELAY_MS);
+    setStatus(`${reason}. Reconnecting in ${Math.round(delay / 1000)} s…`, true);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (!disposed && current === null) start(restarts + 1);
+    }, delay);
+    update();
+  }
+  // The server ended the session, for example because the camera's settings changed
+  // or the stream failed. The video would stay frozen, so start a new session.
+  function sessionRemoved(session) {
+    if (current !== session) return;
+    const stable = session.connectedAt && Date.now() - session.connectedAt >= STABLE_SESSION_MS;
+    restart(stable ? 0 : session.restarts, 'The session ended');
+  }
+  async function connectionLost(session, state) {
+    if (current !== session) return;
+    // If the server ended the session, start a new one; otherwise give up.
+    let removed = false;
+    if (session.id) {
+      try { await sendHeartbeat(session.id); } catch (error) { removed = error.status === 404; }
+    }
+    if (current !== session) return;
+    if (removed) sessionRemoved(session);
+    else { stop(); setStatus(`Connection ${state}`, true); }
+  }
+  async function start(restarts = 0) {
     const profile = selectedProfile();
     if (!profile) return;
+    clearTimeout(restartTimer);
+    restartTimer = null;
     const myGeneration = ++generation;
     let pc;
     let session;
@@ -216,7 +267,7 @@ function cameraTile(camera) {
       pc = new RTCPeerConnection();
       session = {
         pc, token: profile.token, id: null, ptzQueue: Promise.resolve(), ptzPending: 0,
-        heartbeat: null, disconnectTimer: null,
+        heartbeat: null, disconnectTimer: null, connectedAt: null, restarts,
       };
       current = session;
       update(); setStatus('Connecting…');
@@ -229,25 +280,22 @@ function cameraTile(camera) {
         stream.addTrack(event.track);
         video.play().catch(error => { if (current === session) setStatus(`Playback: ${error.message}`, true); });
       });
-      const connectionLost = state => {
-        if (current !== session) return;
-        stop(); setStatus(`Connection ${state}`, true);
-      };
       pc.addEventListener('connectionstatechange', () => {
         if (current !== session) return;
         const state = pc.connectionState;
         clearTimeout(session.disconnectTimer);
         session.disconnectTimer = null;
         if (state === 'connected') {
+          session.connectedAt ??= Date.now();
           setStatus('Playing');
         } else if (state === 'disconnected') {
           setStatus('Connection interrupted, waiting…');
           session.disconnectTimer = setTimeout(() => {
             session.disconnectTimer = null;
-            if (pc.connectionState === 'disconnected') connectionLost('lost');
+            if (pc.connectionState === 'disconnected') connectionLost(session, 'lost');
           }, DISCONNECT_GRACE_MS);
         } else if (state === 'failed' || state === 'closed') {
-          connectionLost(state);
+          connectionLost(session, state);
         }
       });
       await pc.setLocalDescription(await pc.createOffer());
@@ -263,21 +311,25 @@ function cameraTile(camera) {
       }
       session.id = result.id;
       session.heartbeat = setInterval(() => {
-        jsonPost(`/api/session/${encodeURIComponent(session.id)}/heartbeat`, {}).catch(error => {
-          if (current === session) setStatus(`Session heartbeat: ${error.message}`, true);
+        sendHeartbeat(session.id).catch(error => {
+          if (current !== session) return;
+          if (error.status === 404) sessionRemoved(session);
+          else setStatus(`Session heartbeat: ${error.message}`, true);
         });
       }, 10000);
       update();
       await pc.setRemoteDescription({ type: 'answer', sdp: result.answer });
     } catch (error) {
       if (generation === myGeneration) {
-        stop(); setStatus(`Unable to play: ${error.message}`, true);
+        // A restart keeps trying, in case the camera is briefly unavailable.
+        if (restarts > 0) restart(restarts, `Unable to play: ${error.message}`);
+        else { stop(); setStatus(`Unable to play: ${error.message}`, true); }
       } else if (pc && pc.signalingState !== 'closed') pc.close();
     }
   }
-  play.addEventListener('click', () => { if (current) stop(); else start(); });
+  play.addEventListener('click', () => { if (current || restartTimer) stop(); else start(); });
   profiles.addEventListener('change', () => {
-    const wasPlaying = Boolean(current);
+    const wasPlaying = Boolean(current || restartTimer);
     stop();
     if (wasPlaying) start();
   });
