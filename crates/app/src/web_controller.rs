@@ -27,18 +27,18 @@ impl Controller {
         if std::thread::Builder::new()
             .name("lan-controller".into())
             .spawn(move || {
-                let mut server = None;
+                let mut running = None;
                 let initial = web_config::load()
                     .map_err(|e| e.to_string())
-                    .and_then(|config| apply(&mut server, config, &shared));
+                    .and_then(|config| apply(&mut running, config, &shared));
                 let _ = startup.send(initial);
                 while let Ok(command) = rx.recv() {
                     match command {
                         Command::Apply(config, reply) => {
-                            let _ = reply.send(apply(&mut server, config, &shared));
+                            let _ = reply.send(apply(&mut running, config, &shared));
                         }
                         Command::Shutdown(done) => {
-                            drop(server.take());
+                            drop(running.take());
                             drop(done);
                             break;
                         }
@@ -68,15 +68,141 @@ impl Controller {
         stopped
     }
 }
+/// The server that is running, and the settings it was started with.
+struct Running {
+    config: Config,
+    _server: web_server::Server,
+}
+fn start(config: Config, sources: &Arc<RwLock<Vec<Source>>>) -> Result<Running, String> {
+    let server = web_server::start(config.clone(), sources.clone())?;
+    Ok(Running {
+        config,
+        _server: server,
+    })
+}
+/// Applies `config`, keeping the current server running if the new one cannot start.
 fn apply(
-    server: &mut Option<web_server::Server>,
+    running: &mut Option<Running>,
     config: Config,
     sources: &Arc<RwLock<Vec<Source>>>,
 ) -> Result<(), String> {
-    // Drop and join before binding again, so changing settings on the same port works.
-    drop(server.take());
-    if config.enabled {
-        *server = Some(web_server::start(config, sources.clone())?);
+    if !config.enabled {
+        drop(running.take());
+        return Ok(());
     }
-    Ok(())
+    web_config::validate(&config).map_err(|e| e.to_string())?;
+    // On a different address, start the new server before stopping the old one, so a
+    // failure (such as a port in use) changes nothing. This can also fail because the
+    // old server holds an overlapping address, such as 0.0.0.0 for 127.0.0.1, so a
+    // failure falls through to the in-place restart below.
+    if let Some(current) = running.as_ref()
+        && (current.config.bind, current.config.port) != (config.bind, config.port)
+        && let Ok(new) = start(config.clone(), sources)
+    {
+        *running = Some(new);
+        return Ok(());
+    }
+    // The same address cannot be bound twice: stop the old server (joining it releases
+    // the port) and, if the new one fails, start the old one again.
+    let previous = running.take().map(|current| current.config);
+    match start(config, sources) {
+        Ok(new) => {
+            *running = Some(new);
+            Ok(())
+        }
+        Err(error) => {
+            let Some(previous) = previous else {
+                return Err(error);
+            };
+            match start(previous, sources) {
+                Ok(old) => {
+                    *running = Some(old);
+                    Err(format!(
+                        "{error}. The LAN viewer is still running with its previous settings."
+                    ))
+                }
+                Err(_) => Err(format!("{error}. The LAN viewer is stopped.")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    fn free_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+    fn config(port: u16, password: &str) -> Config {
+        Config {
+            enabled: true,
+            bind: Ipv4Addr::LOCALHOST.into(),
+            port,
+            username: "user".into(),
+            password: password.into(),
+        }
+    }
+    /// The status line of an authenticated request, as user:password.
+    fn status(port: u16) -> String {
+        let Ok(mut socket) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+            return "refused".into();
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .write_all(
+                format!(
+                    "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response.lines().next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn a_failed_restart_keeps_the_viewer_running() {
+        let sources = Arc::new(RwLock::new(Vec::new()));
+        let mut running = None;
+        let port = free_port();
+        apply(&mut running, config(port, "password"), &sources).unwrap();
+        assert_eq!(status(port), "HTTP/1.1 200 OK");
+        // Another program holds the new port.
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let error = apply(&mut running, config(taken_port, "password"), &sources).unwrap_err();
+        assert!(error.contains("previous settings"), "{error}");
+        assert_eq!(status(port), "HTTP/1.1 200 OK");
+        // Restarting on the same address still works, with the new settings.
+        apply(&mut running, config(port, "another password"), &sources).unwrap();
+        assert_eq!(status(port), "HTTP/1.1 401 Unauthorized");
+        // A move to a free port releases the old one.
+        let new_port = free_port();
+        apply(&mut running, config(new_port, "password"), &sources).unwrap();
+        assert_eq!(status(new_port), "HTTP/1.1 200 OK");
+        assert_eq!(status(port), "refused");
+        apply(
+            &mut running,
+            Config {
+                enabled: false,
+                ..config(new_port, "password")
+            },
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(status(new_port), "refused");
+    }
 }
