@@ -14,7 +14,8 @@ use crate::storage::Source;
 
 const RTSP_LATENCY_MS: u32 = 500;
 /// A playing tile that stays out of view this long, scrolled away or with
-/// its window minimized, stops streaming until it is seen again.
+/// its window minimized, stops streaming until it is seen again, unless its
+/// sound can be heard.
 const HIDDEN_GRACE: Duration = Duration::from_secs(10);
 
 pub(crate) fn lowest_resolution_profile(profiles: &[onvif::Profile]) -> Option<&onvif::Profile> {
@@ -39,6 +40,9 @@ struct Activity {
     streaming: bool,
     /// Its stream was closed because the tile was out of view.
     paused: bool,
+    /// Its sound can be heard: it is unmuted with some volume. Someone may
+    /// be listening, so it keeps playing out of view.
+    audible: bool,
     hidden_since: Option<Instant>,
     retry_at: Option<Instant>,
 }
@@ -57,7 +61,13 @@ fn next_step(activity: &Activity, now: Instant) -> Step {
         return Step::Wait;
     }
     match activity.hidden_since {
-        Some(since) if !activity.paused && now.duration_since(since) >= HIDDEN_GRACE => Step::Pause,
+        Some(since)
+            if !activity.paused
+                && !activity.audible
+                && now.duration_since(since) >= HIDDEN_GRACE =>
+        {
+            Step::Pause
+        }
         Some(_) => Step::Wait,
         None if !activity.streaming
             && (activity.paused || activity.retry_at.is_some_and(|at| now >= at)) =>
@@ -902,6 +912,7 @@ impl GridPlayback {
                     playing: state.playing,
                     streaming: state.cancel.is_some() || state.player.is_some(),
                     paused: state.paused,
+                    audible: !state.muted && state.volume > 0.0,
                     hidden_since: state.hidden_since,
                     retry_at: state.retry_at,
                 },
@@ -947,6 +958,7 @@ mod tests {
             playing: true,
             streaming: false,
             paused: false,
+            audible: false,
             hidden_since: None,
             retry_at: Some(now + Duration::from_secs(2)),
         };
@@ -972,6 +984,7 @@ mod tests {
             playing: true,
             streaming: true,
             paused: false,
+            audible: false,
             hidden_since: Some(now),
             retry_at: None,
         };
@@ -1002,6 +1015,26 @@ mod tests {
             ..hidden
         };
         assert_eq!(next_step(&stopped, now + HIDDEN_GRACE), Step::Wait);
+    }
+
+    #[test]
+    fn keeps_playing_a_hidden_tile_that_can_be_heard() {
+        let now = Instant::now();
+        let audible = Activity {
+            playing: true,
+            streaming: true,
+            paused: false,
+            audible: true,
+            hidden_since: Some(now),
+            retry_at: None,
+        };
+        assert_eq!(next_step(&audible, now + HIDDEN_GRACE * 10), Step::Wait);
+        // Muted while out of view, it pauses once the grace period is over.
+        let muted = Activity {
+            audible: false,
+            ..audible
+        };
+        assert_eq!(next_step(&muted, now + HIDDEN_GRACE), Step::Pause);
     }
 
     fn profile(token: &str, width: Option<u32>, height: Option<u32>) -> onvif::Profile {
