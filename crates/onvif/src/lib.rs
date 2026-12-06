@@ -4,7 +4,7 @@
 //! UsernameToken digest. Use HTTPS when available: digest does not encrypt traffic.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
+use chrono::{NaiveDate, TimeDelta, Utc};
 use rand::{RngCore, rngs::OsRng};
 use reqwest::{Client, redirect::Policy};
 use roxmltree::{Document, Node};
@@ -21,11 +21,29 @@ const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 
 /// A sanitized failure suitable for showing to the user.
 #[derive(Debug)]
-pub struct Error(String);
+pub struct Error {
+    message: String,
+    kind: ErrorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorKind {
+    /// The camera could not be reached, or stopped answering.
+    Network,
+    Other,
+}
+
+impl Error {
+    /// Whether the camera could not be reached or stopped answering, so the
+    /// same request may succeed later.
+    pub fn is_network(&self) -> bool {
+        self.kind == ErrorKind::Network
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -53,14 +71,62 @@ pub struct Profile {
 pub struct Camera {
     pub information: DeviceInformation,
     pub profiles: Vec<Profile>,
-    client: Client,
+    session: Session,
     media_url: Url,
     media_namespace: &'static str,
     ptz_url: Option<Url>,
     ptz_configurations: HashMap<String, String>,
     ptz_options: Mutex<HashMap<String, Option<PtzOptions>>>,
+}
+
+/// What every request to one camera shares.
+struct Session {
+    client: Client,
+    device_url: Url,
     username: String,
     password: String,
+    /// Added to the local clock for WS-Security timestamps, so a camera whose
+    /// clock is off still accepts them.
+    clock_offset: TimeDelta,
+}
+
+impl Session {
+    async fn open(address: &str, username: &str, password: &str) -> Result<Self, Error> {
+        let device_url = device_url(address)?;
+        let client = http_client()?;
+        // Asking for the time needs no login. A camera that cannot be reached
+        // fails here already; one that does not answer usefully gets no offset.
+        let clock_offset = match camera_time(&client, &device_url).await {
+            Ok(Some(time)) => time - Utc::now(),
+            Ok(None) => TimeDelta::zero(),
+            Err(error) if error.is_network() => return Err(error),
+            Err(_) => TimeDelta::zero(),
+        };
+        Ok(Self {
+            client,
+            device_url,
+            username: username.to_owned(),
+            password: password.to_owned(),
+            clock_offset,
+        })
+    }
+
+    async fn request(
+        &self,
+        url: &Url,
+        namespace: &str,
+        operation: &str,
+        body: &str,
+    ) -> Result<String, Error> {
+        let mut nonce = [0u8; 20];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| error("Could not generate a secure authentication nonce"))?;
+        let created =
+            (Utc::now() + self.clock_offset).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let xml = envelope(body, &self.username, &self.password, &nonce, &created);
+        post(&self.client, url, namespace, operation, xml).await
+    }
 }
 
 /// Fetch device information without discovering media services or profiles.
@@ -69,9 +135,8 @@ pub async fn device_information(
     username: &str,
     password: &str,
 ) -> Result<DeviceInformation, Error> {
-    let device_url = device_url(address)?;
-    let client = http_client()?;
-    fetch_device_information(&client, &device_url, username, password).await
+    let session = Session::open(address, username, password).await?;
+    fetch_device_information(&session).await
 }
 
 fn http_client() -> Result<Client, Error> {
@@ -83,72 +148,74 @@ fn http_client() -> Result<Client, Error> {
         .map_err(|_| error("Could not initialize the camera HTTP client"))
 }
 
-async fn fetch_device_information(
+async fn fetch_device_information(session: &Session) -> Result<DeviceInformation, Error> {
+    let xml = session
+        .request(
+            &session.device_url,
+            DEVICE,
+            "GetDeviceInformation",
+            "<tds:GetDeviceInformation/>",
+        )
+        .await?;
+    parse_information(&xml)
+}
+
+/// The camera's UTC clock, if it reports one.
+async fn camera_time(
     client: &Client,
     device_url: &Url,
-    username: &str,
-    password: &str,
-) -> Result<DeviceInformation, Error> {
-    let xml = request(
+) -> Result<Option<chrono::DateTime<Utc>>, Error> {
+    let xml = post(
         client,
         device_url,
         DEVICE,
-        "GetDeviceInformation",
-        "<tds:GetDeviceInformation/>",
-        username,
-        password,
+        "GetSystemDateAndTime",
+        unauthenticated_envelope("<tds:GetSystemDateAndTime/>"),
     )
     .await?;
-    parse_information(&xml)
+    Ok(parse_camera_time(&xml))
 }
 
 /// Connect to an ONVIF device using a host, base URL, or device-service URL.
 /// Network requests have bounded connect and overall timeouts.
 pub async fn connect(address: &str, username: &str, password: &str) -> Result<Camera, Error> {
-    let device_url = device_url(address)?;
-    let client = http_client()?;
-    let information = fetch_device_information(&client, &device_url, username, password).await?;
-    let services_xml = request(
-        &client,
-        &device_url,
-        DEVICE,
-        "GetServices",
-        "<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>",
-        username,
-        password,
-    )
-    .await?;
-    let (media_url, media_namespace) = parse_services(&services_xml, &device_url)?;
-    let ptz_url = parse_ptz_service(&services_xml, &device_url)?;
+    let session = Session::open(address, username, password).await?;
+    let information = fetch_device_information(&session).await?;
+    let services_xml = session
+        .request(
+            &session.device_url,
+            DEVICE,
+            "GetServices",
+            "<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>",
+        )
+        .await?;
+    let (media_url, media_namespace) = parse_services(&services_xml, &session.device_url)?;
+    let ptz_url = parse_ptz_service(&services_xml, &session.device_url)?;
     let namespace = if media_namespace == MEDIA {
         MEDIA
     } else {
         MEDIA2
     };
-    let profiles_xml = request(
-        &client,
-        &media_url,
-        namespace,
-        "GetProfiles",
-        profiles_request(namespace),
-        username,
-        password,
-    )
-    .await?;
+    let profiles_xml = session
+        .request(
+            &media_url,
+            namespace,
+            "GetProfiles",
+            profiles_request(namespace),
+        )
+        .await?;
     let profiles = parse_profiles(&profiles_xml, namespace)?;
     let ptz_configurations = parse_ptz_configurations(&profiles_xml, namespace)?;
 
     Ok(Camera {
         information,
         profiles,
-        client,
+        session,
         media_url,
         media_namespace,
         ptz_url,
         ptz_configurations,
         ptz_options: Mutex::new(HashMap::new()),
-        username: username.to_owned(),
-        password: password.to_owned(),
     })
 }
 
@@ -184,16 +251,10 @@ impl Camera {
         let body = format!(
             r#"<tptz:ContinuousMove xmlns:tptz="{PTZ}"><tptz:ProfileToken>{token}</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="{x}" y="{y}" space="{space}"/></tptz:Velocity><tptz:Timeout>PT{timeout}S</tptz:Timeout></tptz:ContinuousMove>"#
         );
-        let xml = request(
-            &self.client,
-            url,
-            PTZ,
-            "ContinuousMove",
-            &body,
-            &self.username,
-            &self.password,
-        )
-        .await?;
+        let xml = self
+            .session
+            .request(url, PTZ, "ContinuousMove", &body)
+            .await?;
         let doc = parse_document(&xml)?;
         response_node(&doc, PTZ, "ContinuousMoveResponse")?;
         Ok(())
@@ -212,16 +273,7 @@ impl Camera {
         let body = format!(
             r#"<tptz:Stop xmlns:tptz="{PTZ}"><tptz:ProfileToken>{token}</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>false</tptz:Zoom></tptz:Stop>"#
         );
-        let xml = request(
-            &self.client,
-            url,
-            PTZ,
-            "Stop",
-            &body,
-            &self.username,
-            &self.password,
-        )
-        .await?;
+        let xml = self.session.request(url, PTZ, "Stop", &body).await?;
         let doc = parse_document(&xml)?;
         response_node(&doc, PTZ, "StopResponse")?;
         Ok(())
@@ -240,16 +292,10 @@ impl Camera {
         let body = format!(
             r#"<tptz:GetConfigurationOptions xmlns:tptz="{PTZ}"><tptz:ConfigurationToken>{configuration}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#
         );
-        let xml = request(
-            &self.client,
-            url,
-            PTZ,
-            "GetConfigurationOptions",
-            &body,
-            &self.username,
-            &self.password,
-        )
-        .await?;
+        let xml = self
+            .session
+            .request(url, PTZ, "GetConfigurationOptions", &body)
+            .await?;
         let options = parse_ptz_options(&xml)?;
         self.ptz_options
             .lock()
@@ -271,16 +317,10 @@ impl Camera {
                 "<tr2:GetStreamUri><tr2:Protocol>RTSP</tr2:Protocol><tr2:ProfileToken>{token}</tr2:ProfileToken></tr2:GetStreamUri>"
             )
         };
-        let xml = request(
-            &self.client,
-            &self.media_url,
-            self.media_namespace,
-            "GetStreamUri",
-            &body,
-            &self.username,
-            &self.password,
-        )
-        .await?;
+        let xml = self
+            .session
+            .request(&self.media_url, self.media_namespace, "GetStreamUri", &body)
+            .await?;
         let doc = parse_document(&xml)?;
         let response = response_node(&doc, self.media_namespace, "GetStreamUriResponse")?;
         let uri = descendant_text(response, "Uri")
@@ -305,7 +345,17 @@ fn profiles_request(namespace: &str) -> &'static str {
 }
 
 fn error(message: &str) -> Error {
-    Error(message.to_owned())
+    Error {
+        message: message.to_owned(),
+        kind: ErrorKind::Other,
+    }
+}
+
+fn network_error(message: &str) -> Error {
+    Error {
+        message: message.to_owned(),
+        kind: ErrorKind::Network,
+    }
 }
 
 fn device_url(address: &str) -> Result<Url, Error> {
@@ -362,26 +412,31 @@ fn envelope(body: &str, username: &str, password: &str, nonce: &[u8], created: &
     let digest = STANDARD.encode(hash.finalize());
     let nonce = STANDARD.encode(nonce);
     let username = escape(username);
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tr2="http://www.onvif.org/ver20/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"><s:Header><wsse:Security s:mustUnderstand="1"><wsse:UsernameToken><wsse:Username>{username}</wsse:Username><wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</wsse:Password><wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{nonce}</wsse:Nonce><wsu:Created>{created}</wsu:Created></wsse:UsernameToken></wsse:Security></s:Header><s:Body>{body}</s:Body></s:Envelope>"#
+    soap_envelope(
+        &format!(
+            r#"<s:Header><wsse:Security s:mustUnderstand="1"><wsse:UsernameToken><wsse:Username>{username}</wsse:Username><wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</wsse:Password><wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{nonce}</wsse:Nonce><wsu:Created>{created}</wsu:Created></wsse:UsernameToken></wsse:Security></s:Header>"#
+        ),
+        body,
     )
 }
 
-async fn request(
+fn unauthenticated_envelope(body: &str) -> String {
+    soap_envelope("", body)
+}
+
+fn soap_envelope(header: &str, body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tr2="http://www.onvif.org/ver20/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{header}<s:Body>{body}</s:Body></s:Envelope>"#
+    )
+}
+
+async fn post(
     client: &Client,
     url: &Url,
     namespace: &str,
     operation: &str,
-    body: &str,
-    username: &str,
-    password: &str,
+    xml: String,
 ) -> Result<String, Error> {
-    let mut nonce = [0u8; 20];
-    OsRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| error("Could not generate a secure authentication nonce"))?;
-    let created = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let xml = envelope(body, username, password, &nonce, &created);
     let content_type =
         format!("application/soap+xml; charset=utf-8; action=\"{namespace}/{operation}\"");
     let mut response = client
@@ -392,9 +447,11 @@ async fn request(
         .await
         .map_err(|e| {
             if e.is_timeout() {
-                error("Camera request timed out; check its address and network connection")
+                network_error("Camera request timed out; check its address and network connection")
             } else {
-                error("Could not reach the camera; check its address and network connection")
+                network_error(
+                    "Could not reach the camera; check its address and network connection",
+                )
             }
         })?;
     let status = response.status();
@@ -407,7 +464,7 @@ async fn request(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| error("Could not read the camera response"))?
+        .map_err(|_| network_error("Could not read the camera response"))?
     {
         if chunk.len() as u64 > MAX_RESPONSE - bytes.len() as u64 {
             return Err(error("Camera response is too large"));
@@ -424,9 +481,12 @@ async fn request(
         ));
     }
     if !status.is_success() {
-        return Err(Error(format!(
-            "Camera returned HTTP {status} during {operation}; check the service address and camera settings"
-        )));
+        return Err(Error {
+            message: format!(
+                "Camera returned HTTP {status} during {operation}; check the service address and camera settings"
+            ),
+            kind: ErrorKind::Other,
+        });
     }
     Ok(text)
 }
@@ -477,6 +537,32 @@ fn parse_information(xml: &str) -> Result<DeviceInformation, Error> {
         firmware_version: field("FirmwareVersion")?,
         serial_number: field("SerialNumber")?,
     })
+}
+
+fn parse_camera_time(xml: &str) -> Option<chrono::DateTime<Utc>> {
+    let doc = Document::parse(xml).ok()?;
+    let response = response_node(&doc, DEVICE, "GetSystemDateAndTimeResponse").ok()?;
+    let utc = response
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "UTCDateTime")?;
+    fn child<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+        parent
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == name)
+    }
+    fn number(parent: Node<'_, '_>, name: &str) -> Option<u32> {
+        child(parent, name)?.text()?.trim().parse().ok()
+    }
+    let date = child(utc, "Date")?;
+    let time = child(utc, "Time")?;
+    let year = i32::try_from(number(date, "Year")?).ok()?;
+    let date = NaiveDate::from_ymd_opt(year, number(date, "Month")?, number(date, "Day")?)?;
+    let time = date.and_hms_opt(
+        number(time, "Hour")?,
+        number(time, "Minute")?,
+        number(time, "Second")?,
+    )?;
+    Some(time.and_utc())
 }
 
 fn parse_services(xml: &str, base: &Url) -> Result<(Url, &'static str), Error> {
@@ -956,150 +1042,236 @@ mod tests {
         assert_eq!(parse_information(&info).unwrap().serial_number, "");
     }
 
+    /// One request the mock camera expects, and its reply.
+    struct Exchange {
+        operation: &'static str,
+        status: &'static str,
+        headers: String,
+        body: String,
+    }
+
+    fn reply(operation: &'static str, body: String) -> Exchange {
+        Exchange {
+            operation,
+            status: "200 OK",
+            headers: String::new(),
+            body,
+        }
+    }
+
+    fn time_reply(time: chrono::DateTime<Utc>) -> Exchange {
+        use chrono::{Datelike, Timelike};
+        reply(
+            "GetSystemDateAndTime",
+            soap(&format!(
+                "<d:GetSystemDateAndTimeResponse><d:SystemDateAndTime><t:DateTimeType>Manual</t:DateTimeType><t:DaylightSavings>false</t:DaylightSavings><t:UTCDateTime><t:Time><t:Hour>{}</t:Hour><t:Minute>{}</t:Minute><t:Second>{}</t:Second></t:Time><t:Date><t:Year>{}</t:Year><t:Month>{}</t:Month><t:Day>{}</t:Day></t:Date></t:UTCDateTime></d:SystemDateAndTime></d:GetSystemDateAndTimeResponse>",
+                time.hour(),
+                time.minute(),
+                time.second(),
+                time.year(),
+                time.month(),
+                time.day()
+            )),
+        )
+    }
+
+    const INFORMATION: &str = "<d:GetDeviceInformationResponse><d:Manufacturer>Maker</d:Manufacturer><d:Model>Model</d:Model><d:FirmwareVersion/><d:SerialNumber>123</d:SerialNumber></d:GetDeviceInformationResponse>";
+
+    /// A request the mock camera received.
+    struct Received {
+        headers: String,
+        body: String,
+    }
+
+    impl Received {
+        fn created(&self) -> chrono::DateTime<Utc> {
+            let doc = Document::parse(&self.body).unwrap();
+            let created = descendant_text(doc.root_element(), "Created").unwrap();
+            chrono::DateTime::parse_from_rfc3339(&created)
+                .unwrap()
+                .with_timezone(&Utc)
+        }
+    }
+
+    /// Serves the exchanges in order, one connection each, and returns the
+    /// camera address and, once joined, what it received.
+    fn serve(exchanges: Vec<Exchange>) -> (String, std::thread::JoinHandle<Vec<Received>>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            exchanges
+                .into_iter()
+                .map(|exchange| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 4096];
+                    let body_start = loop {
+                        let n = stream.read(&mut buffer).unwrap();
+                        assert_ne!(n, 0);
+                        request.extend_from_slice(&buffer[..n]);
+                        if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let headers = std::str::from_utf8(&request[..body_start])
+                        .unwrap()
+                        .to_owned();
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    while request.len() < body_start + length {
+                        let n = stream.read(&mut buffer).unwrap();
+                        assert_ne!(n, 0);
+                        request.extend_from_slice(&buffer[..n]);
+                    }
+                    let body = std::str::from_utf8(&request[body_start..body_start + length])
+                        .unwrap()
+                        .to_owned();
+                    let action = format!("/{}\"", exchange.operation);
+                    assert!(
+                        headers.contains(&action),
+                        "expected {} in {headers}",
+                        exchange.operation
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 {}\r\nContent-Type: application/soap+xml\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        exchange.status,
+                        exchange.headers,
+                        exchange.body.len(),
+                        exchange.body
+                    )
+                    .unwrap();
+                    Received { headers, body }
+                })
+                .collect()
+        });
+        (address, server)
+    }
+
+    #[test]
+    fn parses_the_camera_utc_clock() {
+        let time = chrono::DateTime::parse_from_rfc3339("2024-02-29T23:59:58Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_camera_time(&time_reply(time).body), Some(time));
+        let local_only = soap(
+            "<d:GetSystemDateAndTimeResponse><d:SystemDateAndTime><t:LocalDateTime><t:Time><t:Hour>1</t:Hour><t:Minute>2</t:Minute><t:Second>3</t:Second></t:Time><t:Date><t:Year>2024</t:Year><t:Month>1</t:Month><t:Day>1</t:Day></t:Date></t:LocalDateTime></d:SystemDateAndTime></d:GetSystemDateAndTimeResponse>",
+        );
+        assert_eq!(parse_camera_time(&local_only), None);
+        let invalid = time_reply(time).body.replace(">29<", ">30<");
+        assert_eq!(parse_camera_time(&invalid), None);
+    }
+
+    #[tokio::test]
+    async fn timestamps_follow_the_camera_clock() {
+        let camera_time = Utc::now() - TimeDelta::minutes(10);
+        let (address, server) = serve(vec![
+            time_reply(camera_time),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+        ]);
+        device_information(&address, "user", "password")
+            .await
+            .unwrap();
+        let received = server.join().unwrap();
+        assert!(!received[0].body.contains("Security"));
+        let skew = received[1].created() - camera_time;
+        assert!(skew.abs() < TimeDelta::seconds(5), "{skew}");
+    }
+
+    #[tokio::test]
+    async fn a_camera_without_a_clock_answer_gets_no_offset() {
+        let fault = soap(
+            "<s:Fault><s:Code><s:Value>s:Sender</s:Value></s:Code><s:Reason><s:Text xml:lang='en'>no</s:Text></s:Reason></s:Fault>",
+        );
+        let (address, server) = serve(vec![
+            Exchange {
+                status: "400 Bad Request",
+                ..reply("GetSystemDateAndTime", fault)
+            },
+            reply("GetDeviceInformation", soap(INFORMATION)),
+        ]);
+        device_information(&address, "user", "password")
+            .await
+            .unwrap();
+        let received = server.join().unwrap();
+        let skew = received[1].created() - Utc::now();
+        assert!(skew.abs() < TimeDelta::seconds(5), "{skew}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_camera_fails_with_a_network_error() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let error = device_information(&address, "user", "password")
+            .await
+            .unwrap_err();
+        assert!(error.is_network());
+    }
+
     #[tokio::test]
     async fn fetches_device_information_without_media_discovery() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut buffer).unwrap();
-                assert_ne!(count, 0);
-                request.extend_from_slice(&buffer[..count]);
-            }
-            let headers = std::str::from_utf8(&request).unwrap();
-            assert!(headers.starts_with("POST /onvif/device_service "));
-            assert!(headers.contains("GetDeviceInformation"));
-            let reply = soap(
-                "<d:GetDeviceInformationResponse><d:Manufacturer>Maker</d:Manufacturer><d:Model>Model</d:Model><d:FirmwareVersion/><d:SerialNumber>123</d:SerialNumber></d:GetDeviceInformationResponse>",
-            );
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                reply.len(),
-                reply
-            )
-            .unwrap();
-        });
-
-        let info = device_information(&address.to_string(), "user", "password")
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+        ]);
+        let info = device_information(&address, "user", "password")
             .await
             .unwrap();
         assert_eq!(info.manufacturer, "Maker");
         assert_eq!(info.model, "Model");
         assert_eq!(info.firmware_version, "");
         assert_eq!(info.serial_number, "123");
-        server.join().unwrap();
+        let received = server.join().unwrap();
+        assert!(
+            received
+                .iter()
+                .all(|r| r.headers.starts_with("POST /onvif/device_service "))
+        );
     }
 
     #[tokio::test]
     async fn exchanges_device_services_profiles_and_stream_uri() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let replies = [
-                soap(
-                    "<d:GetDeviceInformationResponse><d:Manufacturer>Maker</d:Manufacturer><d:Model>Model</d:Model><d:FirmwareVersion>1</d:FirmwareVersion><d:SerialNumber>123</d:SerialNumber></d:GetDeviceInformationResponse>",
-                ),
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            reply(
+                "GetServices",
                 soap(&format!(
                     "<d:GetServicesResponse><d:Service><d:Namespace>{MEDIA}</d:Namespace><d:XAddr>/media</d:XAddr></d:Service><d:Service><d:Namespace>{PTZ}</d:Namespace><d:XAddr>/ptz</d:XAddr></d:Service></d:GetServicesResponse>"
                 )),
+            ),
+            reply(
+                "GetProfiles",
                 soap(
                     "<m:GetProfilesResponse><m:Profiles token='one&amp;two'><t:Name>Main</t:Name><t:PTZConfiguration token='config&amp;1'/></m:Profiles><m:Profiles token='fixed'><t:Name>Fixed</t:Name></m:Profiles></m:GetProfilesResponse>",
                 ),
+            ),
+            reply(
+                "GetStreamUri",
                 soap(
                     "<m:GetStreamUriResponse><m:MediaUri><t:Uri>rtsp://camera/live</t:Uri></m:MediaUri></m:GetStreamUriResponse>",
                 ),
-                options_xml("PT1S", "PT60S", PAN_TILT_SPACE),
-                soap("<p:ContinuousMoveResponse/>"),
-                soap("<p:StopResponse/>"),
-            ];
-            let operations = [
-                "GetDeviceInformation",
-                "GetServices",
-                "GetProfiles",
-                "GetStreamUri",
+            ),
+            reply(
                 "GetConfigurationOptions",
-                "ContinuousMove",
-                "Stop",
-            ];
-            let mut nonces = Vec::new();
-            for (operation, reply) in operations.into_iter().zip(replies) {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0; 4096];
-                let body_start = loop {
-                    let n = stream.read(&mut buffer).unwrap();
-                    assert_ne!(n, 0);
-                    request.extend_from_slice(&buffer[..n]);
-                    if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break i + 4;
-                    }
-                };
-                let headers = std::str::from_utf8(&request[..body_start]).unwrap();
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (key, value) = line.split_once(':')?;
-                        key.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                while request.len() < body_start + length {
-                    let n = stream.read(&mut buffer).unwrap();
-                    assert_ne!(n, 0);
-                    request.extend_from_slice(&buffer[..n]);
-                }
-                let body = std::str::from_utf8(&request[body_start..body_start + length]).unwrap();
-                assert!(body.contains(operation));
-                assert!(!body.contains("super-secret"));
-                if operation == "GetStreamUri" {
-                    assert!(body.contains("one&amp;two"));
-                }
-                if operation == "GetConfigurationOptions" {
-                    assert!(body.contains("config&amp;1"));
-                }
-                if operation == "ContinuousMove" {
-                    assert!(body.contains("one&amp;two"));
-                    assert!(body.contains("urn:space&amp;1"));
-                    assert!(body.contains("x=\"-0.5\""));
-                    assert!(body.contains("y=\"0.5\""));
-                    assert!(body.contains("PT2S"));
-                }
-                if operation == "Stop" {
-                    assert!(body.contains("<tptz:PanTilt>true</tptz:PanTilt>"));
-                    assert!(body.contains("<tptz:Zoom>false</tptz:Zoom>"));
-                }
-                let doc = Document::parse(body).unwrap();
-                let nonce = doc
-                    .descendants()
-                    .find(|n| n.tag_name().name() == "Nonce")
-                    .unwrap()
-                    .text()
-                    .unwrap()
-                    .to_owned();
-                assert!(!nonces.contains(&nonce));
-                nonces.push(nonce);
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
-            }
-        });
-        let camera = connect(&address.to_string(), "user", "super-secret")
-            .await
-            .unwrap();
+                options_xml("PT1S", "PT60S", PAN_TILT_SPACE),
+            ),
+            reply("ContinuousMove", soap("<p:ContinuousMoveResponse/>")),
+            reply("Stop", soap("<p:StopResponse/>")),
+        ]);
+        let camera = connect(&address, "user", "super-secret").await.unwrap();
         assert_eq!(camera.information.model, "Model");
         assert_eq!(camera.profiles[0].token, "one&two");
         assert_eq!(
@@ -1111,6 +1283,37 @@ mod tests {
         assert!(camera.ptz_move("one&two", f32::NAN, 0.0).await.is_err());
         camera.ptz_move("one&two", -1.0, 1.0).await.unwrap();
         camera.ptz_stop("one&two").await.unwrap();
-        server.join().unwrap();
+
+        let received = server.join().unwrap();
+        let body = |operation: &str| {
+            &received
+                .iter()
+                .find(|r| r.headers.contains(&format!("/{operation}\"")))
+                .unwrap()
+                .body
+        };
+        assert!(received.iter().all(|r| !r.body.contains("super-secret")));
+        assert!(body("GetStreamUri").contains("one&amp;two"));
+        assert!(body("GetConfigurationOptions").contains("config&amp;1"));
+        let movement = body("ContinuousMove");
+        assert!(movement.contains("one&amp;two"));
+        assert!(movement.contains("urn:space&amp;1"));
+        assert!(movement.contains("x=\"-0.5\""));
+        assert!(movement.contains("y=\"0.5\""));
+        assert!(movement.contains("PT2S"));
+        assert!(body("Stop").contains("<tptz:PanTilt>true</tptz:PanTilt>"));
+        assert!(body("Stop").contains("<tptz:Zoom>false</tptz:Zoom>"));
+        let mut nonces: Vec<_> = received
+            .iter()
+            .skip(1)
+            .map(|r| {
+                let doc = Document::parse(&r.body).unwrap();
+                descendant_text(doc.root_element(), "Nonce").unwrap()
+            })
+            .collect();
+        let count = nonces.len();
+        nonces.sort();
+        nonces.dedup();
+        assert_eq!(nonces.len(), count);
     }
 }
