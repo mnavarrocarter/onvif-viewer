@@ -1134,4 +1134,124 @@ mod tests {
             "{message:?}"
         );
     }
+
+    #[test]
+    fn records_video_and_audio_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, Duration::from_secs(1));
+        add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
+        add_track(
+            &pipeline,
+            &gate,
+            "audiotestsrc is-live=true ! audioconvert ! alawenc ! rtppcmapay",
+            "rtppcmadepay",
+        );
+        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Started)
+        );
+        thread::sleep(Duration::from_millis(1500));
+        commands.send(Command::Stop).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Finished)
+        );
+        worker.join().unwrap();
+        assert!(has_seek_index(&path), "the recording was not finalized");
+        let mut tracks = played_tracks(&path);
+        tracks.sort();
+        assert_eq!(tracks, ["audio_0", "video_0"]);
+    }
+
+    #[test]
+    fn an_unwritable_folder_fails_to_start_and_leaves_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("read-only");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Permissions do not bind a privileged user.
+        if std::fs::File::create(folder.join("probe")).is_ok() {
+            eprintln!("skipped: the folder is writable despite its permissions");
+            return;
+        }
+        let path = folder.join("clip.mkv");
+        // The folder exists and the file does not, so only opening the file
+        // can tell.
+        assert_eq!(validate_destination(&path), Ok(()));
+        let (pipeline, gate) = test_pipeline(&path, TRACK_SETTLE);
+        add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
+        let (_commands, events, worker) = spawn_worker(pipeline.clone(), gate, &path);
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        let Event::Failed(message) = event else {
+            panic!("expected a failure, got {event:?}");
+        };
+        assert!(
+            message.starts_with("Could not start recording: ") && message.contains("for writing"),
+            "the failure did not quote the file sink's error: {message}"
+        );
+        assert_eq!(pipeline.current_state(), gst::State::Null);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn destinations_are_checked_before_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(validate_destination(&dir.path().join("clip.mkv")), Ok(()));
+        assert_eq!(
+            validate_destination(&dir.path().join("missing").join("clip.mkv")),
+            Err("The selected recording folder is not available.".into())
+        );
+        let existing = dir.path().join("existing.mkv");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert_eq!(
+            validate_destination(&existing),
+            Err("A file already exists at the selected recording location.".into())
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        assert_eq!(
+            validate_destination(Path::new("/")),
+            Err("The selected recording location has no folder.".into())
+        );
+    }
+
+    #[test]
+    fn stopping_while_the_camera_connects_ends_at_once_without_a_file() {
+        // A camera that accepts the connection but never answers.
+        let camera = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let recording = Recording::start(Request {
+            uri: format!("rtsp://{}/stream", camera.local_addr().unwrap()),
+            username: "user".into(),
+            password: "password".into(),
+            destination: path.clone(),
+        })
+        .unwrap();
+        // Wait until the recording asked the camera for its stream.
+        let (_connection, _) = camera.accept().unwrap();
+        recording.stop();
+        let stopped = Instant::now();
+        let event = loop {
+            match recording.try_event() {
+                Ok(event) => break event,
+                Err(TryRecvError::Empty) => {
+                    assert!(stopped.elapsed() < Duration::from_secs(5), "stop hung");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryRecvError::Disconnected) => panic!("the worker ended silently"),
+            }
+        };
+        assert_eq!(event, Event::Failed(NOTHING_RECORDED.into()));
+        assert!(
+            stopped.elapsed() < Duration::from_secs(2),
+            "stopping took {:?}",
+            stopped.elapsed()
+        );
+        assert!(!path.exists(), "the empty recording was left behind");
+    }
 }
