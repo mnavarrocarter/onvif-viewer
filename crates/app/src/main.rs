@@ -1,4 +1,5 @@
 mod feed;
+mod finalize;
 mod grid_playback;
 mod ptz;
 mod ptz_lease;
@@ -1352,6 +1353,19 @@ fn build_ui(app: &Application) {
                 tile.ptz.shutdown();
                 tile.resume.set(false);
                 tile.playback.close();
+            }
+            // Close camera windows explicitly instead of relying on
+            // destroy-with-parent, so each one hands its recording over to be
+            // finalized before the application can quit.
+            let feeds: Vec<_> = library
+                .feeds
+                .borrow_mut()
+                .drain()
+                .flat_map(|(_, windows)| windows)
+                .filter_map(|window| window.upgrade())
+                .collect();
+            for feed in feeds {
+                feed.close();
             }
         }
         glib::Propagation::Proceed

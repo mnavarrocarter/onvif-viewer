@@ -506,39 +506,10 @@ impl GridPlayback {
             dialog.hide();
         }
         if let Some(recorder) = recorder {
-            recorder.stop();
-            let window = self.window().map(|window| window.downgrade());
-            // Keep the application alive until the independent muxer has finalized.
-            let hold = gtk::gio::Application::default().map(|app| app.hold());
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                let _hold = &hold;
-                match recorder.try_event() {
-                    Ok(recording::Event::Finished) => glib::ControlFlow::Break,
-                    Ok(recording::Event::Failed(error)) => {
-                        if let Some(window) = window
-                            .as_ref()
-                            .and_then(|window| window.upgrade())
-                            .filter(|window| window.is_visible())
-                        {
-                            let dialog = adw::MessageDialog::new(
-                                Some(&window),
-                                Some("Could not finalize recording"),
-                                Some(&error),
-                            );
-                            dialog.add_response("close", "Close");
-                            dialog.present();
-                        } else {
-                            eprintln!("Could not finalize recording: {error}");
-                        }
-                        glib::ControlFlow::Break
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        eprintln!("The recording worker ended unexpectedly while finalizing.");
-                        glib::ControlFlow::Break
-                    }
-                    _ => glib::ControlFlow::Continue,
-                }
-            });
+            crate::finalize::finish_in_background(
+                recorder,
+                self.window().map(|window| window.downgrade()),
+            );
         }
         self.stop();
         self.update_capture_buttons();
