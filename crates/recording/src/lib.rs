@@ -350,6 +350,7 @@ fn build_pipeline(
         };
         let media = structure.get::<&str>("media").unwrap_or("");
         let encoding = structure.get::<&str>("encoding-name").unwrap_or("");
+        let video = media == "video";
         let branch = match (media, encoding) {
             ("video", "H264") => "rtph264depay ! h264parse config-interval=-1",
             ("video", "H265") => "rtph265depay ! h265parse config-interval=-1",
@@ -364,7 +365,7 @@ fn build_pipeline(
             .zip(weak_mux.upgrade())
             .ok_or(())
             .and_then(|(pipeline, mux)| {
-                add_recording_stream(&pipeline, &mux, &added, pad, branch).map_err(|_| ())
+                add_recording_stream(&pipeline, &mux, &added, pad, branch, video).map_err(|_| ())
             });
         if result.is_err() {
             gst::element_error!(
@@ -458,11 +459,12 @@ fn add_recording_stream(
     gate: &TrackGate,
     pad: &gst::Pad,
     description: &str,
+    video: bool,
 ) -> Result<(), gst::glib::BoolError> {
     // Keep the gate locked while linking so it cannot open half-way through.
     let mut state = gate.state.lock().unwrap();
     if state.hold(pad) {
-        link_recording_stream(pipeline, mux, pad, description)
+        link_recording_stream(pipeline, mux, pad, description, video)
     } else {
         discard_stream(pipeline, pad)
     }
@@ -483,14 +485,25 @@ fn discard_stream(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<(), gst::g
     Ok(())
 }
 
+/// Links a camera track to the muxer. A `video` track is recorded from its
+/// first keyframe: the camera's stream is joined mid-sequence, and frames
+/// before the first keyframe refer to pictures the recording never had, so
+/// players would show them corrupted.
 fn link_recording_stream(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     pad: &gst::Pad,
     description: &str,
+    video: bool,
 ) -> Result<(), gst::glib::BoolError> {
     let bin = gst::parse::bin_from_description(description, true)
         .map_err(|_| gst::glib::bool_error!("Could not create recording stream"))?;
+    if video {
+        let output = bin
+            .static_pad("src")
+            .ok_or_else(|| gst::glib::bool_error!("Missing recording source pad"))?;
+        drop_until_keyframe(&output);
+    }
     pipeline.add(&bin)?;
     bin.link(mux)?;
     bin.sync_state_with_parent()?;
@@ -500,6 +513,31 @@ fn link_recording_stream(
     pad.link(&sink)
         .map_err(|_| gst::glib::bool_error!("Could not link recording stream"))?;
     Ok(())
+}
+
+/// Drops the frames passing `pad` until its first keyframe, then removes
+/// itself.
+fn drop_until_keyframe(pad: &gst::Pad) {
+    let delta = |buffer: &gst::BufferRef| buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, info| match &mut info.data {
+            Some(gst::PadProbeData::Buffer(buffer)) if delta(buffer) => gst::PadProbeReturn::Drop,
+            Some(gst::PadProbeData::BufferList(list)) => {
+                match list.iter().position(|buffer| !delta(buffer)) {
+                    None => gst::PadProbeReturn::Drop,
+                    Some(first) => {
+                        if first > 0 {
+                            list.make_mut().remove(..first);
+                        }
+                        gst::PadProbeReturn::Remove
+                    }
+                }
+            }
+            Some(gst::PadProbeData::Buffer(_)) => gst::PadProbeReturn::Remove,
+            _ => gst::PadProbeReturn::Ok,
+        },
+    );
 }
 
 /// Validates the destination before the worker starts, producing an actionable
@@ -559,6 +597,7 @@ mod tests {
             gate,
             &source.static_pad("src").unwrap(),
             branch,
+            branch.starts_with("rtph26"),
         )
         .unwrap();
         source.sync_state_with_parent().unwrap();
@@ -659,6 +698,81 @@ mod tests {
         );
         worker.join().unwrap();
         assert_eq!(played_tracks(&path), ["video_0"]);
+    }
+
+    /// Whether the first video frame of a recording is a keyframe.
+    fn starts_at_keyframe(path: &Path) -> bool {
+        let decoder =
+            gst::parse::launch("filesrc name=input ! matroskademux ! fakesink name=output")
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+        decoder
+            .by_name("input")
+            .unwrap()
+            .set_property("location", path.to_str().unwrap());
+        let (first_tx, first) = mpsc::sync_channel(1);
+        decoder
+            .by_name("output")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    let _ =
+                        first_tx.try_send(!buffer.flags().contains(gst::BufferFlags::DELTA_UNIT));
+                }
+                gst::PadProbeReturn::Remove
+            });
+        decoder.set_state(gst::State::Playing).unwrap();
+        let keyframe = first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the recording holds no video");
+        decoder.set_state(gst::State::Null).unwrap();
+        keyframe
+    }
+
+    #[test]
+    fn recording_joined_mid_sequence_starts_at_a_keyframe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, Duration::from_millis(200));
+        let camera = add_track(
+            &pipeline,
+            &gate,
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! identity name=join ! rtph264pay",
+            H264_BRANCH,
+        );
+        // The camera's stream is joined part-way between two keyframes.
+        let skipped = std::sync::atomic::AtomicU32::new(0);
+        camera
+            .by_name("join")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Remove
+                }
+            });
+        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Started)
+        );
+        thread::sleep(Duration::from_millis(1500));
+        commands.send(Command::Stop).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Finished)
+        );
+        worker.join().unwrap();
+        assert!(
+            starts_at_keyframe(&path),
+            "the recording started mid-sequence"
+        );
     }
 
     #[test]
@@ -871,6 +985,7 @@ mod tests {
             &pipeline.by_name("mux").unwrap(),
             &source.static_pad("src").unwrap(),
             "rtppcmadepay",
+            false,
         )
         .unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();

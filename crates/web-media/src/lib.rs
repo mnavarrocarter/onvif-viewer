@@ -9,7 +9,11 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Condvar, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -180,6 +184,61 @@ fn outbound_caps(caps: &gst::Caps, codec: &str) -> gst::Caps {
             .remove_field("profile-level-id");
     }
     result
+}
+
+/// Drops the video passing `pad` until its first keyframe, then removes
+/// itself. A decoder or viewer that joins a stream mid-sequence would
+/// otherwise get frames that refer to ones it never saw, and show corrupted
+/// pictures until the camera's next keyframe.
+fn drop_until_keyframe(pad: &gst::Pad) {
+    drop_until_ready_keyframe(pad, || true);
+}
+
+/// Like [`drop_until_keyframe`], but also drops every frame, keyframes
+/// included, while `ready` returns false.
+fn drop_until_ready_keyframe(pad: &gst::Pad, ready: impl Fn() -> bool + Send + Sync + 'static) {
+    let delta = |buffer: &gst::BufferRef| buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, info| match &mut info.data {
+            Some(gst::PadProbeData::Buffer(_) | gst::PadProbeData::BufferList(_)) if !ready() => {
+                gst::PadProbeReturn::Drop
+            }
+            Some(gst::PadProbeData::Buffer(buffer)) if delta(buffer) => gst::PadProbeReturn::Drop,
+            Some(gst::PadProbeData::BufferList(list)) => {
+                match list.iter().position(|buffer| !delta(buffer)) {
+                    None => gst::PadProbeReturn::Drop,
+                    Some(first) => {
+                        if first > 0 {
+                            list.make_mut().remove(..first);
+                        }
+                        gst::PadProbeReturn::Remove
+                    }
+                }
+            }
+            Some(gst::PadProbeData::Buffer(_)) => gst::PadProbeReturn::Remove,
+            _ => gst::PadProbeReturn::Ok,
+        },
+    );
+}
+
+/// Asks the encoder upstream for a keyframe, so a viewer that just joined
+/// does not wait for the next scheduled one.
+fn force_key_unit() -> gst::Event {
+    gst::event::CustomUpstream::new(
+        gst::Structure::builder("GstForceKeyUnit")
+            .field("all-headers", true)
+            .build(),
+    )
+}
+
+/// Lets video through the shared transcoder again. Its decoder still holds the
+/// pictures from before the valve closed, so it starts again at a keyframe.
+fn open_transcoder(valve: &gst::Element) {
+    if let Some(output) = valve.static_pad("src") {
+        drop_until_keyframe(&output);
+    }
+    valve.set_property("drop", false);
 }
 
 fn media_decoder_bin(depay: &str, tail: &str) -> Result<gst::Bin, String> {
@@ -886,7 +945,7 @@ impl Peer {
         if let Some(valve) = guard.as_ref() {
             let mut count = self.inner.transcode_peers.lock().unwrap();
             if *count == 0 {
-                valve.set_property("drop", false);
+                open_transcoder(valve);
             }
             *count += 1;
             self.uses_transcode = true;
@@ -986,12 +1045,46 @@ impl Peer {
         let branch_sink = bin
             .static_pad("sink")
             .ok_or_else(|| error("Missing RTP sink pad."))?;
+        if codec == "H264" {
+            self.start_at_keyframe(
+                &pad("branch_input", "src")?,
+                &branch_sink,
+                expected_input.is_none(),
+            );
+        }
         tee_pad.link(&branch_sink).map_err(|reason| {
             error(format!("Could not link the {codec} camera track: {reason}"))
         })?;
         bin.sync_state_with_parent()
             .map_err(|_| error("Could not start the WebRTC media branch."))?;
         Ok(())
+    }
+    /// Starts this viewer's video at a keyframe. WebRTC discards media until
+    /// the browser connection is up, so frames are dropped until then too,
+    /// and the first frame the browser gets is a keyframe. `encoded` is true
+    /// when the shared encoder feeds this viewer: it is then asked for a
+    /// keyframe once the browser is connected. A camera passed through
+    /// cannot be asked, so that viewer waits for the camera's next keyframe.
+    fn start_at_keyframe(&self, output: &gst::Pad, input: &gst::Pad, encoded: bool) {
+        let connected = Arc::new(AtomicBool::new(false));
+        let ready = Arc::clone(&connected);
+        drop_until_ready_keyframe(output, move || ready.load(Ordering::Acquire));
+        let input = input.downgrade();
+        let on_connected = move |webrtc: &gst::Element| {
+            if webrtc.property::<webrtc::WebRTCPeerConnectionState>("connection-state")
+                == webrtc::WebRTCPeerConnectionState::Connected
+                && !connected.swap(true, Ordering::AcqRel)
+                && encoded
+                && let Some(input) = input.upgrade()
+            {
+                input.push_event(force_key_unit());
+            }
+        };
+        on_connected(&self.webrtc);
+        self.webrtc
+            .connect_notify(Some("connection-state"), move |webrtc, _| {
+                on_connected(webrtc)
+            });
     }
     /// True after WebRTC reports failure or closure, or after this viewer's own
     /// media elements failed. Disconnected may be transient.
@@ -1112,11 +1205,50 @@ mod tests {
         (stream, valve)
     }
 
+    /// Whether the first picture slice in an H.264 RTP packet belongs to a
+    /// keyframe, or `None` when it holds no slice start, such as one with only
+    /// parameter sets. The receiver's own depayloader cannot tell: it marks a
+    /// picture as a keyframe when parameter sets come before it.
+    fn first_h264_slice(packet: &[u8]) -> Option<bool> {
+        let csrc = usize::from(*packet.first()? & 0x0f) * 4;
+        let mut offset = 12 + csrc;
+        if packet[0] & 0x10 != 0 {
+            let words = u16::from_be_bytes([*packet.get(offset + 2)?, *packet.get(offset + 3)?]);
+            offset += 4 + usize::from(words) * 4;
+        }
+        let payload = packet.get(offset..)?;
+        let slice = |nal: u8| match nal & 0x1f {
+            1 => Some(false),
+            5 => Some(true),
+            _ => None,
+        };
+        match *payload.first()? & 0x1f {
+            // STAP-A: 16-bit sizes, each followed by a NAL unit.
+            24 => {
+                let mut rest = &payload[1..];
+                while rest.len() > 2 {
+                    let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                    if let Some(found) = slice(*rest.get(2)?) {
+                        return Some(found);
+                    }
+                    rest = rest.get(2 + size..)?;
+                }
+                None
+            }
+            // FU-A: only the first fragment starts a slice.
+            28 if payload.get(1)? & 0x80 != 0 => slice(*payload.get(1)?),
+            28 => None,
+            nal => slice(nal),
+        }
+    }
+
     /// A WebRTC receiver that signals every decoded frame.
     struct Receiver {
         pipeline: gst::Pipeline,
         webrtc: gst::Element,
         frames: mpsc::Receiver<()>,
+        /// Whether the first H.264 frame received was a keyframe.
+        first_keyframe: mpsc::Receiver<bool>,
     }
     impl Receiver {
         fn new(profile_level_id: &str) -> Self {
@@ -1124,6 +1256,23 @@ mod tests {
                 .unwrap().downcast::<gst::Pipeline>().unwrap();
             let webrtc = pipeline.by_name("receiver").unwrap();
             let depay = pipeline.by_name("depay").unwrap();
+            let (first_tx, first_keyframe) = mpsc::sync_channel(1);
+            depay.static_pad("sink").unwrap().add_probe(
+                gst::PadProbeType::BUFFER,
+                move |_, info| {
+                    let slice = info
+                        .buffer()
+                        .and_then(|packet| packet.map_readable().ok())
+                        .and_then(|packet| first_h264_slice(&packet));
+                    match slice {
+                        Some(keyframe) => {
+                            let _ = first_tx.try_send(keyframe);
+                            gst::PadProbeReturn::Remove
+                        }
+                        None => gst::PadProbeReturn::Ok,
+                    }
+                },
+            );
             webrtc.connect_pad_added(move |_, pad| {
                 let sink = depay.static_pad("sink").unwrap();
                 if !sink.is_linked() {
@@ -1157,6 +1306,7 @@ mod tests {
                 pipeline,
                 webrtc,
                 frames,
+                first_keyframe,
             }
         }
 
@@ -1301,6 +1451,85 @@ mod tests {
             "passthrough stopped when another viewer left",
         );
         drop(direct);
+    }
+
+    #[test]
+    fn keyframe_gate_starts_at_the_first_keyframe() {
+        gst::init().unwrap();
+        let frame = |pts: u64, keyframe: bool| {
+            let mut buffer = gst::Buffer::new();
+            let data = buffer.get_mut().unwrap();
+            data.set_pts(gst::ClockTime::from_mseconds(pts));
+            if !keyframe {
+                data.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            buffer
+        };
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (buffers, lists) = (Arc::clone(&received), Arc::clone(&received));
+        let output = gst::Pad::builder(gst::PadDirection::Sink)
+            .chain_function(move |_, _, buffer| {
+                buffers
+                    .lock()
+                    .unwrap()
+                    .push(buffer.pts().unwrap().mseconds());
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .chain_list_function(move |_, _, list| {
+                let mut received = lists.lock().unwrap();
+                received.extend(list.iter().map(|b| b.pts().unwrap().mseconds()));
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build();
+        let input = gst::Pad::builder(gst::PadDirection::Src).build();
+        input.link(&output).unwrap();
+        output.set_active(true).unwrap();
+        input.set_active(true).unwrap();
+        input.push_event(gst::event::StreamStart::new("keyframes"));
+        input.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+            gst::ClockTime,
+        >::new()));
+
+        drop_until_keyframe(&input);
+        for (pts, keyframe) in [(0, false), (1, false), (2, true), (3, false)] {
+            input.push(frame(pts, keyframe)).unwrap();
+        }
+        assert_eq!(*received.lock().unwrap(), [2, 3]);
+
+        // A keyframe in the middle of a list drops only what precedes it.
+        received.lock().unwrap().clear();
+        drop_until_keyframe(&input);
+        input
+            .push_list(gst::BufferList::from_iter([frame(4, false)]))
+            .unwrap();
+        input
+            .push_list(gst::BufferList::from_iter([
+                frame(5, false),
+                frame(6, true),
+                frame(7, false),
+            ]))
+            .unwrap();
+        input.push(frame(8, false)).unwrap();
+        assert_eq!(*received.lock().unwrap(), [6, 7, 8]);
+    }
+
+    #[test]
+    fn new_viewers_start_at_a_keyframe() {
+        let (stream, _) = test_stream();
+        // Join mid-sequence: the test camera sends a keyframe every second.
+        std::thread::sleep(Duration::from_millis(1300));
+        let direct = Receiver::new("42e01f");
+        let _direct_peer = direct.connect(&stream);
+        let transcoded = Receiver::new("42001f");
+        let transcoded_peer = transcoded.connect(&stream);
+        assert!(transcoded_peer.uses_transcode);
+        for (receiver, kind) in [(&direct, "passthrough"), (&transcoded, "transcoding")] {
+            let keyframe = receiver
+                .first_keyframe
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|_| panic!("the {kind} viewer received no video"));
+            assert!(keyframe, "the {kind} viewer started mid-sequence");
+        }
     }
 
     #[test]
@@ -1490,6 +1719,46 @@ mod tests {
             flooded <= 30,
             "reopening the transcoder produced {flooded} duplicate frames"
         );
+    }
+
+    #[test]
+    fn reopened_transcoder_starts_at_a_keyframe() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=25 ! h264parse name=camera fakesink name=output sync=false")
+            .unwrap().downcast::<gst::Pipeline>().unwrap();
+        let transcode = media_decoder_bin(
+            "queue",
+            &format!(
+                "valve name=web_valve drop=false drop-mode=forward-sticky-events ! {VIDEO_TRANSCODE}"
+            ),
+        )
+        .unwrap();
+        let valve = transcode.by_name("web_valve").unwrap();
+        let decoder_input = valve.static_pad("src").unwrap().peer().unwrap();
+        pipeline.add(&transcode).unwrap();
+        let camera = pipeline.by_name("camera").unwrap();
+        let output = pipeline.by_name("output").unwrap();
+        gst::Element::link_many([&camera, transcode.upcast_ref(), &output]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Reopen mid-sequence, as when a transcoding viewer joins while
+        // only passthrough viewers were watching.
+        valve.set_property("drop", true);
+        std::thread::sleep(Duration::from_millis(1300));
+        let (first_tx, first) = mpsc::sync_channel(1);
+        decoder_input.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buffer) = info.buffer() {
+                let _ = first_tx.try_send(!buffer.flags().contains(gst::BufferFlags::DELTA_UNIT));
+            }
+            gst::PadProbeReturn::Remove
+        });
+        open_transcoder(&valve);
+        let keyframe = first
+            .recv_timeout(TIMEOUT)
+            .expect("the reopened transcoder received no video");
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(keyframe, "the reopened transcoder started mid-sequence");
     }
 
     #[test]
