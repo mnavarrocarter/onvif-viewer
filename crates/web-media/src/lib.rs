@@ -11,7 +11,7 @@ use std::{
     fmt,
     sync::{
         Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -28,6 +28,9 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// packet, and many cameras list an audio track they never send.
 const TRACK_SETTLE: Duration = Duration::from_secs(2);
 const MAX_SDP: usize = 256 * 1024;
+/// Video for a new viewer starts once WebRTC reports the browser connected.
+/// Should it never report that, video starts after this long anyway.
+const CONNECTED_FALLBACK: Duration = Duration::from_secs(5);
 // videorate must not fill long input gaps: when the transcoder valve reopens
 // after idling, it would otherwise duplicate the stale last frame for the
 // whole idle period and flood x264enc. Gaps above one second are skipped.
@@ -191,12 +194,17 @@ fn outbound_caps(caps: &gst::Caps, codec: &str) -> gst::Caps {
 /// otherwise get frames that refer to ones it never saw, and show corrupted
 /// pictures until the camera's next keyframe.
 fn drop_until_keyframe(pad: &gst::Pad) {
-    drop_until_ready_keyframe(pad, || true);
+    drop_until_ready_keyframe(pad, || true, Arc::default());
 }
 
 /// Like [`drop_until_keyframe`], but also drops every frame, keyframes
-/// included, while `ready` returns false.
-fn drop_until_ready_keyframe(pad: &gst::Pad, ready: impl Fn() -> bool + Send + Sync + 'static) {
+/// included, while `ready` returns false. `skipped` counts the frames dropped
+/// once ready, while waiting for a keyframe.
+fn drop_until_ready_keyframe(
+    pad: &gst::Pad,
+    ready: impl Fn() -> bool + Send + Sync + 'static,
+    skipped: Arc<AtomicUsize>,
+) {
     let delta = |buffer: &gst::BufferRef| buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
     pad.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
@@ -204,12 +212,19 @@ fn drop_until_ready_keyframe(pad: &gst::Pad, ready: impl Fn() -> bool + Send + S
             Some(gst::PadProbeData::Buffer(_) | gst::PadProbeData::BufferList(_)) if !ready() => {
                 gst::PadProbeReturn::Drop
             }
-            Some(gst::PadProbeData::Buffer(buffer)) if delta(buffer) => gst::PadProbeReturn::Drop,
+            Some(gst::PadProbeData::Buffer(buffer)) if delta(buffer) => {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Drop
+            }
             Some(gst::PadProbeData::BufferList(list)) => {
                 match list.iter().position(|buffer| !delta(buffer)) {
-                    None => gst::PadProbeReturn::Drop,
+                    None => {
+                        skipped.fetch_add(list.len(), Ordering::Relaxed);
+                        gst::PadProbeReturn::Drop
+                    }
                     Some(first) => {
                         if first > 0 {
+                            skipped.fetch_add(first, Ordering::Relaxed);
                             list.make_mut().remove(..first);
                         }
                         gst::PadProbeReturn::Remove
@@ -222,8 +237,16 @@ fn drop_until_ready_keyframe(pad: &gst::Pad, ready: impl Fn() -> bool + Send + S
     );
 }
 
-/// Asks the encoder upstream for a keyframe, so a viewer that just joined
-/// does not wait for the next scheduled one.
+/// Whether a new viewer's video can start: once WebRTC reports the browser
+/// connected, or after [`CONNECTED_FALLBACK`] in case it never does.
+fn video_ready(connected: bool, waited: Duration) -> bool {
+    connected || waited >= CONNECTED_FALLBACK
+}
+
+/// Asks upstream for a keyframe, so a viewer that just joined does not wait
+/// for the next scheduled one. The shared encoder makes one at once; for a
+/// camera passed through, rtspsrc's RTP session can turn the request into a
+/// picture loss indication, which a camera may answer or ignore.
 fn force_key_unit() -> gst::Event {
     gst::event::CustomUpstream::new(
         gst::Structure::builder("GstForceKeyUnit")
@@ -917,6 +940,10 @@ pub struct Peer {
     uses_transcode: bool,
     branches: Mutex<Vec<Branch>>,
     failure: Failure,
+    /// Video frames dropped after the connection was up, while this viewer
+    /// waited for a keyframe.
+    #[cfg_attr(not(test), allow(dead_code))]
+    keyframe_wait: Arc<AtomicUsize>,
 }
 impl Peer {
     fn new(inner: Arc<Inner>) -> Result<Self, Error> {
@@ -936,6 +963,7 @@ impl Peer {
             uses_transcode: false,
             branches: Mutex::new(Vec::new()),
             failure: Arc::new(Mutex::new(None)),
+            keyframe_wait: Arc::default(),
         };
         // Register before the element can post errors to the shared bus.
         peer.own(&peer.webrtc);
@@ -1059,7 +1087,7 @@ impl Peer {
             .static_pad("sink")
             .ok_or_else(|| error("Missing RTP sink pad."))?;
         if codec == "H264" {
-            self.start_at_keyframe(&pad("branch_input", "src")?, &branch_sink, !passthrough);
+            self.start_at_keyframe(&pad("branch_input", "src")?, &branch_sink);
         }
         tee_pad.link(&branch_sink).map_err(|reason| {
             error(format!("Could not link the {codec} camera track: {reason}"))
@@ -1070,30 +1098,33 @@ impl Peer {
     }
     /// Starts this viewer's video at a keyframe. WebRTC discards media until
     /// the browser connection is up, so frames are dropped until then too,
-    /// and the first frame the browser gets is a keyframe. `encoded` is true
-    /// when the shared encoder feeds this viewer: it is then asked for a
-    /// keyframe once the browser is connected. A camera passed through
-    /// cannot be asked, so that viewer waits for the camera's next keyframe.
-    fn start_at_keyframe(&self, output: &gst::Pad, input: &gst::Pad, encoded: bool) {
+    /// and the first frame the browser gets is a keyframe. Once connected,
+    /// the viewer asks upstream for a keyframe. Should WebRTC never report
+    /// the connection, video starts after [`CONNECTED_FALLBACK`] anyway. ICE
+    /// being connected is not enough: media is still discarded until the
+    /// DTLS handshake that follows it is done.
+    fn start_at_keyframe(&self, output: &gst::Pad, input: &gst::Pad) {
         let connected = Arc::new(AtomicBool::new(false));
         let ready = Arc::clone(&connected);
-        drop_until_ready_keyframe(output, move || ready.load(Ordering::Acquire));
+        let attached = Instant::now();
+        drop_until_ready_keyframe(
+            output,
+            move || video_ready(ready.load(Ordering::Acquire), attached.elapsed()),
+            Arc::clone(&self.keyframe_wait),
+        );
         let input = input.downgrade();
-        let on_connected = move |webrtc: &gst::Element| {
+        let on_change = move |webrtc: &gst::Element| {
             if webrtc.property::<webrtc::WebRTCPeerConnectionState>("connection-state")
                 == webrtc::WebRTCPeerConnectionState::Connected
                 && !connected.swap(true, Ordering::AcqRel)
-                && encoded
                 && let Some(input) = input.upgrade()
             {
                 input.push_event(force_key_unit());
             }
         };
-        on_connected(&self.webrtc);
+        on_change(&self.webrtc);
         self.webrtc
-            .connect_notify(Some("connection-state"), move |webrtc, _| {
-                on_connected(webrtc)
-            });
+            .connect_notify(Some("connection-state"), move |webrtc, _| on_change(webrtc));
     }
     /// True after WebRTC reports failure or closure, or after this viewer's own
     /// media elements failed. Disconnected may be transient.
@@ -1166,10 +1197,15 @@ mod tests {
 
     const TEST_CAMERA: &str = "videotestsrc is-live=true ! videoconvert ! capsfilter name=format caps=video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! video/x-h264,profile=constrained-baseline ! h264parse";
 
-    /// A shared stream fed by a test camera, monitored like a real ingest.
+    /// A shared stream fed by the test camera, monitored like a real ingest.
     fn test_stream() -> (Stream, gst::Element) {
+        test_stream_from(TEST_CAMERA)
+    }
+
+    /// A shared stream fed by `camera`, monitored like a real ingest.
+    fn test_stream_from(camera: &str) -> (Stream, gst::Element) {
         gst::init().unwrap();
-        let pipeline = gst::parse::launch(&format!("{TEST_CAMERA} ! tee name=raw_video allow-not-linked=true tee name=video allow-not-linked=true tee name=audio allow-not-linked=true"))
+        let pipeline = gst::parse::launch(&format!("{camera} ! tee name=raw_video allow-not-linked=true tee name=video allow-not-linked=true tee name=audio allow-not-linked=true"))
             .unwrap().downcast::<gst::Pipeline>().unwrap();
         let raw_video = pipeline.by_name("raw_video").unwrap();
         let video = pipeline.by_name("video").unwrap();
@@ -1376,6 +1412,24 @@ mod tests {
         }
     }
 
+    /// Waits until the caps on `pad` match.
+    fn wait_for_caps(pad: &gst::Pad, matches: impl Fn(&gst::StructureRef) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !pad
+            .current_caps()
+            .and_then(|caps| caps.structure(0).map(&matches))
+            .unwrap_or(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{} never got the expected caps: {:?}",
+                pad.name(),
+                pad.current_caps()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn wait_until_closed(peer: &Peer, context: &str) {
         let deadline = Instant::now() + TIMEOUT;
         while !peer.is_closed() {
@@ -1520,17 +1574,85 @@ mod tests {
             .unwrap();
         input.push(frame(8, false)).unwrap();
         assert_eq!(*received.lock().unwrap(), [6, 7, 8]);
+
+        // Until ready, keyframes are dropped too; once ready, only the
+        // frames before the next keyframe count as skipped.
+        received.lock().unwrap().clear();
+        let ready = Arc::new(AtomicBool::new(false));
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let is_ready = Arc::clone(&ready);
+        drop_until_ready_keyframe(
+            &input,
+            move || is_ready.load(Ordering::Acquire),
+            Arc::clone(&skipped),
+        );
+        input.push(frame(9, true)).unwrap();
+        input.push(frame(10, false)).unwrap();
+        ready.store(true, Ordering::Release);
+        input.push(frame(11, false)).unwrap();
+        input.push(frame(12, true)).unwrap();
+        assert_eq!(*received.lock().unwrap(), [12]);
+        assert_eq!(skipped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn video_starts_without_a_connected_report_after_a_while() {
+        assert!(!video_ready(false, Duration::ZERO));
+        assert!(!video_ready(false, CONNECTED_FALLBACK / 2));
+        assert!(video_ready(true, Duration::ZERO));
+        assert!(video_ready(false, CONNECTED_FALLBACK));
     }
 
     #[test]
     fn new_viewers_start_at_a_keyframe() {
-        let (stream, _) = test_stream();
-        // Join mid-sequence: the test camera sends a keyframe every second.
-        std::thread::sleep(Duration::from_millis(1300));
+        // A camera with a keyframe every three seconds that ignores
+        // keyframe requests, so viewers are certain to join mid-sequence.
+        let (stream, _) = test_stream_from(&TEST_CAMERA.replace(
+            "key-int-max=15 ! video/x-h264,profile=constrained-baseline ! h264parse",
+            "key-int-max=45 ! video/x-h264,profile=constrained-baseline ! h264parse name=camera",
+        ));
+        let camera = stream
+            .inner
+            .pipeline
+            .by_name("camera")
+            .unwrap()
+            .static_pad("src")
+            .unwrap();
+        let requested = Arc::new(AtomicBool::new(false));
+        let request_seen = Arc::clone(&requested);
+        camera.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            let is_request = info.event().is_some_and(|event| {
+                event
+                    .structure()
+                    .is_some_and(|s| s.name() == "GstForceKeyUnit")
+            });
+            if is_request {
+                request_seen.store(true, Ordering::Release);
+                gst::PadProbeReturn::Drop
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        });
+        // Join just after a keyframe.
+        let (keyframe_tx, keyframe) = mpsc::sync_channel(1);
+        camera.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if info
+                .buffer()
+                .is_some_and(|b| !b.flags().contains(gst::BufferFlags::DELTA_UNIT))
+            {
+                let _ = keyframe_tx.try_send(());
+                gst::PadProbeReturn::Remove
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        });
+        keyframe.recv_timeout(TIMEOUT).unwrap();
+
         let direct = Receiver::new("42e01f");
-        let _direct_peer = direct.connect(&stream);
+        let direct_peer = direct.connect(&stream);
         let transcoded = Receiver::new("42001f");
         let transcoded_peer = transcoded.connect(&stream);
+        assert!(!direct_peer.uses_transcode);
         assert!(transcoded_peer.uses_transcode);
         for (receiver, kind) in [(&direct, "passthrough"), (&transcoded, "transcoding")] {
             let keyframe = receiver
@@ -1539,6 +1661,14 @@ mod tests {
                 .unwrap_or_else(|_| panic!("the {kind} viewer received no video"));
             assert!(keyframe, "the {kind} viewer started mid-sequence");
         }
+        assert!(
+            direct_peer.keyframe_wait.load(Ordering::Relaxed) > 0,
+            "the passthrough viewer did not join mid-sequence, so the gate was not exercised"
+        );
+        assert!(
+            requested.load(Ordering::Acquire),
+            "the passthrough viewer did not ask the camera for a keyframe"
+        );
     }
 
     #[test]
@@ -1654,9 +1784,15 @@ mod tests {
             .pipeline
             .by_name("format")
             .unwrap()
-            .set_property("caps", format);
-        // Wait until the new format has reached the viewers.
-        std::thread::sleep(Duration::from_secs(1));
+            .set_property("caps", format.clone());
+        let raw_input = stream.inner.raw_video.static_pad("sink").unwrap();
+        let wanted = format.structure(0).unwrap().to_owned();
+        wait_for_caps(&raw_input, |caps| {
+            caps.get::<i32>("width") == wanted.get::<i32>("width")
+                && caps.get::<i32>("height") == wanted.get::<i32>("height")
+                && caps.get::<gst::Fraction>("framerate")
+                    == wanted.get::<gst::Fraction>("framerate")
+        });
 
         transcoded_receiver.expect_new_frame(
             Duration::from_secs(10),
@@ -1685,20 +1821,14 @@ mod tests {
             Duration::from_secs(10),
             "the passthrough viewer stopped after a compatible format change",
         );
-        assert!(!direct.is_closed(), "the passthrough viewer was closed");
         let decoded = receiver
             .pipeline
             .by_name("output")
             .unwrap()
             .static_pad("sink")
-            .unwrap()
-            .current_caps()
             .unwrap();
-        assert_eq!(
-            decoded.structure(0).unwrap().get::<i32>("width"),
-            Ok(640),
-            "the passthrough viewer did not get the new format"
-        );
+        wait_for_caps(&decoded, |caps| caps.get::<i32>("width") == Ok(640));
+        assert!(!direct.is_closed(), "the passthrough viewer was closed");
     }
 
     #[test]
