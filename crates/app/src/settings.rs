@@ -187,6 +187,9 @@ pub(crate) fn connection_error(error: &onvif::Error) -> &'static str {
         "Camera rejected authentication; check the username, password, and camera clock" => {
             "Camera rejected authentication. Check the username, password, and camera clock."
         }
+        "Camera HTTPS certificate is not trusted; it may be self-signed or issued for another name" => {
+            "The camera's HTTPS certificate is not trusted; it may be self-signed. Install a trusted certificate on the camera, or use its HTTP address on a trusted network."
+        }
         "Camera rejected the request time; check the camera clock" => {
             "Camera rejected the request time. Check the camera clock."
         }

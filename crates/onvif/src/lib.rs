@@ -34,6 +34,8 @@ enum ErrorKind {
     Network,
     /// The camera rejected the credentials.
     Authentication,
+    /// The camera's HTTPS certificate is not trusted.
+    Certificate,
     Other,
 }
 
@@ -106,7 +108,9 @@ impl Session {
         let clock_offset = match camera_time(&client, &device_url).await {
             Ok(Some(time)) => time - Utc::now(),
             Ok(None) => TimeDelta::zero(),
-            Err(error) if error.is_network() => return Err(error),
+            Err(error) if matches!(error.kind, ErrorKind::Network | ErrorKind::Certificate) => {
+                return Err(error);
+            }
             Err(_) => TimeDelta::zero(),
         };
         Ok(Self {
@@ -372,6 +376,9 @@ fn http_client() -> Result<Client, Error> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .redirect(Policy::none())
+        // Cameras are usually on the local network, and their RTSP streams
+        // never go through an HTTP proxy either.
+        .no_proxy()
         .build()
         .map_err(|_| error("Could not initialize the camera HTTP client"))
 }
@@ -752,7 +759,12 @@ async fn exchange(
         request = request.header(reqwest::header::AUTHORIZATION, authorization);
     }
     let mut response = request.body(xml).send().await.map_err(|e| {
-        if e.is_timeout() {
+        if is_certificate_error(&e) {
+            Error {
+                message: CERTIFICATE_ERROR.to_owned(),
+                kind: ErrorKind::Certificate,
+            }
+        } else if e.is_timeout() {
             network_error("Camera request timed out; check its address and network connection")
         } else {
             network_error("Could not reach the camera; check its address and network connection")
@@ -796,6 +808,27 @@ async fn exchange(
         });
     }
     Ok(Reply::Body(text))
+}
+
+const CERTIFICATE_ERROR: &str =
+    "Camera HTTPS certificate is not trusted; it may be self-signed or issued for another name";
+
+/// Whether a request failed because the camera's TLS certificate was
+/// rejected. The TLS library is not a direct dependency, so its error is
+/// recognized by its message anywhere in the chain of causes.
+fn is_certificate_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("certificate")
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 fn authentication_error() -> Error {
@@ -1431,6 +1464,28 @@ mod tests {
         );
         assert!(stream_url("http://public.example/live", &base).is_err());
         assert!(stream_url("not a uri", &base).is_err());
+    }
+
+    #[test]
+    fn certificate_errors_are_recognized_in_the_cause_chain() {
+        #[derive(Debug)]
+        struct Wrapper(std::io::Error);
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let rejected = Wrapper(std::io::Error::other(
+            "invalid peer certificate: UnknownIssuer",
+        ));
+        assert!(is_certificate_error(&rejected));
+        let refused = Wrapper(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(!is_certificate_error(&refused));
     }
 
     #[test]
