@@ -451,17 +451,23 @@ struct PtzSupport {
 /// Remembers which profiles support pan/tilt, so listing cameras does not connect to
 /// every camera on every call.
 #[derive(Default)]
-struct PtzSupportCache(std::sync::Mutex<HashMap<u64, PtzSupport>>);
+struct PtzSupportCache {
+    known: std::sync::Mutex<HashMap<u64, PtzSupport>>,
+    /// Lookups in progress, shared by concurrent calls.
+    probing: std::sync::Mutex<HashMap<u64, (Source, Probe)>>,
+}
+/// A lookup's result: pan/tilt support, and whether every profile could be checked.
+type Probe = Arc<tokio::sync::OnceCell<(PtzProfiles, bool)>>;
 impl PtzSupportCache {
     fn get(&self, source: &Source, now: Instant) -> Option<PtzProfiles> {
-        let cache = self.0.lock().unwrap();
+        let cache = self.known.lock().unwrap();
         let entry = cache.get(&source.id)?;
         (same_web_source(&entry.source, source) && entry.expires.is_none_or(|at| now < at))
             .then(|| entry.profiles.clone())
     }
     fn store(&self, source: Source, profiles: PtzProfiles, complete: bool, now: Instant) {
         let expires = (!complete).then(|| now + PTZ_SUPPORT_RETRY);
-        self.0.lock().unwrap().insert(
+        self.known.lock().unwrap().insert(
             source.id,
             PtzSupport {
                 source,
@@ -472,10 +478,30 @@ impl PtzSupportCache {
     }
     /// Forgets cameras that are no longer configured.
     fn retain(&self, sources: &[Source]) {
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|id, _| sources.iter().any(|source| source.id == *id));
+        let configured = |id: &u64| sources.iter().any(|source| source.id == *id);
+        self.known.lock().unwrap().retain(|id, _| configured(id));
+        self.probing.lock().unwrap().retain(|id, _| configured(id));
+    }
+    /// The lookup in progress for `source`, or a new one.
+    fn probe(&self, source: &Source) -> Probe {
+        let mut probing = self.probing.lock().unwrap();
+        match probing.get(&source.id) {
+            // A finished one is stale: `get` already found no usable result.
+            Some((probed, probe)) if same_web_source(probed, source) && !probe.initialized() => {
+                probe.clone()
+            }
+            _ => {
+                let probe = Probe::default();
+                probing.insert(source.id, (source.clone(), probe.clone()));
+                probe
+            }
+        }
+    }
+    fn finish(&self, id: u64, probe: &Probe) {
+        let mut probing = self.probing.lock().unwrap();
+        if probing.get(&id).is_some_and(|(_, p)| Arc::ptr_eq(p, probe)) {
+            probing.remove(&id);
+        }
     }
 }
 /// Asks a camera which of its profiles support pan/tilt. The flag reports whether every
@@ -498,7 +524,8 @@ async fn probe_ptz(source: Source) -> (PtzProfiles, bool) {
     (profiles, complete)
 }
 /// Pan/tilt support for each of `sources`, in order. Cameras missing from the cache
-/// are probed concurrently, so one slow camera does not delay the others.
+/// are probed concurrently, so one slow camera does not delay the others, and a camera
+/// already being probed for another call is not probed again.
 async fn ptz_support<P, F>(
     cache: &PtzSupportCache,
     sources: &[Source],
@@ -513,14 +540,21 @@ where
     let mut probes = tokio::task::JoinSet::new();
     for (index, source) in sources.iter().enumerate() {
         if results[index].is_none() {
+            let shared = cache.probe(source);
+            // Only runs if no other call is probing this camera. If that call is
+            // cancelled, this one runs its own probe instead.
             let probe = probe(source.clone());
-            probes.spawn(async move { (index, probe.await) });
+            probes.spawn(async move {
+                let result = shared.get_or_init(|| probe).await.clone();
+                (index, result, shared)
+            });
         }
     }
     while let Some(probed) = probes.join_next().await {
-        let Ok((index, (profiles, complete))) = probed else {
+        let Ok((index, (profiles, complete), shared)) = probed else {
             continue;
         };
+        cache.finish(sources[index].id, &shared);
         cache.store(
             sources[index].clone(),
             profiles.clone(),
@@ -951,9 +985,10 @@ mod tests {
         // Every probe waits for all the others, so this only finishes if they overlap.
         let barrier = Arc::new(tokio::sync::Barrier::new(sources.len()));
         let probe = |source: Source| {
-            probes.fetch_add(1, Ordering::SeqCst);
+            let probes = probes.clone();
             let barrier = barrier.clone();
             async move {
+                probes.fetch_add(1, Ordering::SeqCst);
                 barrier.wait().await;
                 let supported = source.id != 2;
                 (PtzProfiles::from([("profile".to_owned(), supported)]), true)
@@ -969,6 +1004,31 @@ mod tests {
         let again = ptz_support(&cache, &sources, probe).await;
         assert_eq!(again, support);
         assert_eq!(probes.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_share_ptz_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sources: Vec<_> = (1..=2)
+            .map(|id| test_source(id, format!("http://camera-{id}")))
+            .collect();
+        let cache = PtzSupportCache::default();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probe = |_: Source| {
+            let probes = probes.clone();
+            async move {
+                probes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                (PtzProfiles::from([("profile".to_owned(), true)]), false)
+            }
+        };
+        let (first, second) = tokio::join!(
+            ptz_support(&cache, &sources, probe),
+            ptz_support(&cache, &sources, probe)
+        );
+        assert_eq!(first, second);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert!(cache.probing.lock().unwrap().is_empty());
     }
 
     #[test]
