@@ -861,14 +861,16 @@ const CERTIFICATE_ERROR: &str =
 
 /// Whether a request failed because the camera's TLS certificate was
 /// rejected. The TLS library is not a direct dependency, so its error is
-/// recognized by its message anywhere in the chain of causes.
+/// recognized by its message anywhere in the chain of causes. Other
+/// certificate problems, such as a camera asking for a client certificate,
+/// are not about trusting the camera.
 fn is_certificate_error(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut cause = Some(error);
     while let Some(error) = cause {
         if error
             .to_string()
             .to_ascii_lowercase()
-            .contains("certificate")
+            .contains("invalid peer certificate")
         {
             return true;
         }
@@ -1536,6 +1538,11 @@ mod tests {
         assert!(is_certificate_error(&rejected));
         let refused = Wrapper(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(!is_certificate_error(&refused));
+        // The camera asking for a client certificate is not about trusting it.
+        let client = Wrapper(std::io::Error::other(
+            "received fatal alert: CertificateRequired",
+        ));
+        assert!(!is_certificate_error(&client));
     }
 
     #[test]
