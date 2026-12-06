@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -171,7 +172,7 @@ impl PersistentStore {
     }
 
     fn open_at(dir: &Path, secrets: Box<dyn Secrets>) -> Result<Self, StorageError> {
-        fs::create_dir_all(dir).map_err(|_| database_error())?;
+        Self::create_private_dir(dir)?;
         let lock_path = dir.join("library.lock");
         let lock = Self::lock(&lock_path)?;
         let db = Connection::open(dir.join("library.sqlite3")).map_err(|_| database_error())?;
@@ -213,6 +214,25 @@ impl PersistentStore {
         store.cleanup()?;
         drop(lock);
         Ok(store)
+    }
+
+    // Camera addresses, usernames and serial numbers are private to the user.
+    // Missing folders are created with mode 0700, as the XDG base directory
+    // spec asks, and a library folder made by an older version is tightened.
+    // Tightening is best-effort: a file system without Unix permissions must
+    // not stop the library from loading.
+    fn create_private_dir(dir: &Path) -> Result<(), StorageError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| database_error())?;
+        if let Ok(metadata) = fs::metadata(dir)
+            && metadata.permissions().mode() & 0o077 != 0
+        {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
     }
 
     // Every process uses the same advisory lock, including readers, so a secret
@@ -758,6 +778,27 @@ mod tests {
         let message = store.list().err().unwrap().to_string();
         assert!(message.contains("Unlock GNOME Keyring"));
         assert!(!message.contains("private-value"));
+    }
+
+    #[test]
+    fn library_folder_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+
+        let dir = root.path().join("data/onvif-viewer");
+        drop(persistent(&dir, &secrets));
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&root.path().join("data")), 0o700);
+
+        // A folder created with default permissions by an older version is tightened.
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(persistent(&old, &secrets));
+        assert_eq!(mode(&old), 0o700);
     }
 
     fn secret_key(store: &PersistentStore, id: u64) -> String {
