@@ -73,7 +73,10 @@ struct Running {
     config: Config,
     _server: web_server::Server,
 }
-fn start(config: Config, sources: &Arc<RwLock<Vec<Source>>>) -> Result<Running, String> {
+fn start(
+    config: Config,
+    sources: &Arc<RwLock<Vec<Source>>>,
+) -> Result<Running, web_server::StartError> {
     let server = web_server::start(config.clone(), sources.clone())?;
     Ok(Running {
         config,
@@ -92,15 +95,24 @@ fn apply(
     }
     web_config::validate(&config).map_err(|e| e.to_string())?;
     // On a different address, start the new server before stopping the old one, so a
-    // failure (such as a port in use) changes nothing. This can also fail because the
-    // old server holds an overlapping address, such as 0.0.0.0 for 127.0.0.1, so a
-    // failure falls through to the in-place restart below.
+    // failure (such as a port in use) leaves the old one and its sessions untouched.
     if let Some(current) = running.as_ref()
         && (current.config.bind, current.config.port) != (config.bind, config.port)
-        && let Ok(new) = start(config.clone(), sources)
     {
-        *running = Some(new);
-        return Ok(());
+        match start(config.clone(), sources) {
+            Ok(new) => {
+                *running = Some(new);
+                return Ok(());
+            }
+            // On the same port, the old server may hold an overlapping address itself,
+            // such as 0.0.0.0 for 127.0.0.1: restart in place below.
+            Err(error) if error.address_in_use && current.config.port == config.port => {}
+            Err(error) => {
+                return Err(format!(
+                    "{error}. The LAN viewer is still running with its previous settings."
+                ));
+            }
+        }
     }
     // The same address cannot be bound twice: stop the old server (joining it releases
     // the port) and, if the new one fails, start the old one again.
@@ -112,7 +124,7 @@ fn apply(
         }
         Err(error) => {
             let Some(previous) = previous else {
-                return Err(error);
+                return Err(error.to_string());
             };
             match start(previous, sources) {
                 Ok(old) => {
@@ -171,6 +183,65 @@ mod tests {
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response.lines().next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_running_server_untouched() {
+        let sources = Arc::new(RwLock::new(Vec::new()));
+        let mut running = None;
+        let port = free_port();
+        apply(&mut running, config(port, "password"), &sources).unwrap();
+        // A keep-alive connection would be closed if the server restarted.
+        let mut kept = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        kept.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let get = format!(
+            "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\n\r\n"
+        );
+        // Reads one response, so the next one can be read from the same connection.
+        let read_response = |stream: &mut TcpStream| {
+            let mut response = Vec::new();
+            let mut byte = [0; 1];
+            while !response.ends_with(b"\r\n\r\n") {
+                assert_eq!(
+                    stream.read(&mut byte).unwrap(),
+                    1,
+                    "the connection was closed"
+                );
+                response.push(byte[0]);
+            }
+            let head = String::from_utf8(response).unwrap();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            head
+        };
+        kept.write_all(get.as_bytes()).unwrap();
+        assert!(read_response(&mut kept).starts_with("HTTP/1.1 200"));
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let error = apply(&mut running, config(taken_port, "password"), &sources).unwrap_err();
+        assert!(error.contains("previous settings"), "{error}");
+        kept.write_all(get.as_bytes()).unwrap();
+        assert!(read_response(&mut kept).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn a_move_to_an_overlapping_address_restarts_in_place() {
+        let sources = Arc::new(RwLock::new(Vec::new()));
+        let mut running = None;
+        let port = free_port();
+        let everywhere = Config {
+            bind: Ipv4Addr::UNSPECIFIED.into(),
+            ..config(port, "password")
+        };
+        apply(&mut running, everywhere, &sources).unwrap();
+        apply(&mut running, config(port, "password"), &sources).unwrap();
+        assert_eq!(status(port), "HTTP/1.1 200 OK");
     }
 
     #[test]

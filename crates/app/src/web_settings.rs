@@ -290,8 +290,10 @@ pub fn open(
                         ui.save.set_sensitive(true);
                         match result {
                             Ok(()) => ui.window.close(),
+                            // The settings are already saved: say that they still
+                            // apply at the next start unless they are corrected.
                             Err(error) => ui.message(&format!(
-                                "Settings saved, but the server could not be applied: {error}"
+                                "The settings were saved but could not be applied: {error}\n\nONVIF Viewer will use the saved settings the next time it starts. Correct them and save again, or turn the LAN viewer off."
                             )),
                         }
                     });

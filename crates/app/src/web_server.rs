@@ -144,14 +144,37 @@ impl Drop for Server {
     }
 }
 
-pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
+/// Why the server could not start.
+#[derive(Debug)]
+pub struct StartError {
+    message: String,
+    /// The listen address is already in use.
+    pub address_in_use: bool,
+}
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl From<String> for StartError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            address_in_use: false,
+        }
+    }
+}
+
+pub fn start(config: Config, sources: Sources) -> Result<Server, StartError> {
     start_with(config, sources, LIMITS)
 }
-fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server, String> {
+fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server, StartError> {
     crate::web_config::validate(&config).map_err(|e| e.to_string())?;
     let address = SocketAddr::new(config.bind, config.port);
-    let listener = TcpListener::bind(address)
-        .map_err(|e| format!("Cannot listen for the LAN viewer on {address}: {e}"))?;
+    let listener = TcpListener::bind(address).map_err(|e| StartError {
+        message: format!("Cannot listen for the LAN viewer on {address}: {e}"),
+        address_in_use: e.kind() == std::io::ErrorKind::AddrInUse,
+    })?;
     listener
         .set_nonblocking(true)
         .map_err(|_| "Cannot configure LAN listener".to_owned())?;
