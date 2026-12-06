@@ -724,13 +724,7 @@ impl Stream {
                 } else {
                     tee
                 };
-                peer.attach(
-                    tee,
-                    codec,
-                    index as u32,
-                    &caps,
-                    if passthrough { raw_caps.as_ref() } else { None },
-                )?;
+                peer.attach(tee, codec, index as u32, &caps, passthrough)?;
                 if codec == "H264" {
                     video_added = true;
                 } else {
@@ -825,7 +819,15 @@ fn signal_promise(
 // branch refuses it, so either would let one viewer stop the shared ingest.
 // This pad accepts whatever the camera sends, records a failure for this
 // viewer alone, and reports the data to the tee as handled.
-fn viewer_input(target: &gst::Pad, failure: Failure) -> Result<gst::GhostPad, Error> {
+//
+// A viewer that gets the camera's H.264 passed through has the browser's
+// negotiated `passthrough` caps. When the camera changes its video format,
+// the new format must still fit them, or only this viewer fails.
+fn viewer_input(
+    target: &gst::Pad,
+    failure: Failure,
+    passthrough: Option<gst::Structure>,
+) -> Result<gst::GhostPad, Error> {
     let chain_failure = Arc::clone(&failure);
     let list_failure = Arc::clone(&failure);
     Ok(gst::GhostPad::builder_with_target(target)
@@ -842,6 +844,19 @@ fn viewer_input(target: &gst::Pad, failure: Failure) -> Result<gst::GhostPad, Er
             })
         })
         .event_function(move |pad, parent, event| {
+            if let gst::EventView::Caps(caps) = event.view()
+                && let Some(browser) = &passthrough
+                && !caps
+                    .caps()
+                    .structure(0)
+                    .is_some_and(|camera| compatible_camera_h264(camera, browser))
+            {
+                record(
+                    &failure,
+                    error("The camera changed to a video format this viewer cannot receive."),
+                );
+                return true;
+            }
             let sticky = event.is_sticky();
             if gst::Pad::event_default(pad, parent, event) {
                 true
@@ -957,7 +972,7 @@ impl Peer {
         codec: &str,
         index: u32,
         caps: &gst::Caps,
-        expected_input: Option<&gst::Caps>,
+        passthrough: bool,
     ) -> Result<(), Error> {
         let pt = caps
             .structure(0)
@@ -979,12 +994,7 @@ impl Peer {
         {
             transceiver.set_property("direction", webrtc::WebRTCRTPTransceiverDirection::Sendonly);
         }
-        let input_filter = if expected_input.is_some() {
-            "capsfilter name=input ! "
-        } else {
-            ""
-        };
-        let bin = gst::parse::bin_from_description(&format!("queue name=branch_input max-size-buffers=30 max-size-bytes=0 max-size-time=0 leaky=downstream ! {input_filter}{pay} pt={pt} ! capsfilter name=filter"), false)
+        let bin = gst::parse::bin_from_description(&format!("queue name=branch_input max-size-buffers=30 max-size-bytes=0 max-size-time=0 leaky=downstream ! {pay} pt={pt} ! capsfilter name=filter"), false)
             .map_err(|_| error("Could not construct a WebRTC media branch. Check GStreamer RTP plugins."))?;
         let pad = |element: &str, pad: &str| {
             bin.by_name(element)
@@ -995,15 +1005,18 @@ impl Peer {
             .map_err(|_| error("Could not configure the WebRTC media branch."))?
             .name("src")
             .build();
-        let input = viewer_input(&pad("branch_input", "sink")?, Arc::clone(&self.failure))?;
+        let browser = caps
+            .structure(0)
+            .filter(|_| passthrough)
+            .map(|s| s.to_owned());
+        let input = viewer_input(
+            &pad("branch_input", "sink")?,
+            Arc::clone(&self.failure),
+            browser,
+        )?;
         bin.add_pad(&output)
             .and_then(|_| bin.add_pad(&input))
             .map_err(|_| error("Could not configure the WebRTC media branch."))?;
-        if let Some(expected) = expected_input {
-            bin.by_name("input")
-                .ok_or_else(|| error("Could not constrain camera H.264 caps."))?
-                .set_property("caps", expected);
-        }
         let filter_caps = outbound_caps(caps, codec);
         bin.by_name("filter")
             .ok_or_else(|| error("Could not configure RTP caps."))?
@@ -1046,11 +1059,7 @@ impl Peer {
             .static_pad("sink")
             .ok_or_else(|| error("Missing RTP sink pad."))?;
         if codec == "H264" {
-            self.start_at_keyframe(
-                &pad("branch_input", "src")?,
-                &branch_sink,
-                expected_input.is_none(),
-            );
+            self.start_at_keyframe(&pad("branch_input", "src")?, &branch_sink, !passthrough);
         }
         tee_pad.link(&branch_sink).map_err(|reason| {
             error(format!("Could not link the {codec} camera track: {reason}"))
@@ -1625,8 +1634,10 @@ mod tests {
         assert!(stream.check().is_err());
     }
 
-    #[test]
-    fn camera_format_change_closes_only_passthrough_viewers() {
+    /// Connects a passthrough and a transcoding viewer, switches the test
+    /// camera to `format`, and checks that the transcoding viewer and the
+    /// stream are unaffected. Returns the passthrough viewer and its receiver.
+    fn change_camera_format(format: gst::Caps) -> (Stream, Receiver, Peer) {
         let (stream, _) = test_stream();
         let direct_receiver = Receiver::new("42e01f");
         let direct = direct_receiver.connect(&stream);
@@ -1638,21 +1649,14 @@ mod tests {
         transcoded_receiver
             .expect_new_frame(Duration::from_secs(15), "transcoding decoded no frames");
 
-        // The passthrough branch only accepts the exact format it negotiated.
         stream
             .inner
             .pipeline
             .by_name("format")
             .unwrap()
-            .set_property(
-                "caps",
-                gst::Caps::builder("video/x-raw")
-                    .field("width", 640i32)
-                    .field("height", 480i32)
-                    .field("framerate", gst::Fraction::new(15, 1))
-                    .build(),
-            );
-        wait_until_closed(&direct, "the passthrough viewer was not closed");
+            .set_property("caps", format);
+        // Wait until the new format has reached the viewers.
+        std::thread::sleep(Duration::from_secs(1));
 
         transcoded_receiver.expect_new_frame(
             Duration::from_secs(10),
@@ -1661,9 +1665,54 @@ mod tests {
         assert!(!transcoded.is_closed(), "the transcoding viewer was closed");
         assert!(
             stream.check().is_ok(),
-            "a passthrough viewer's rejected format failed the shared stream: {:?}",
+            "a passthrough viewer's format change failed the shared stream: {:?}",
             stream.check().err()
         );
+        (stream, direct_receiver, direct)
+    }
+
+    #[test]
+    fn compatible_camera_format_change_keeps_passthrough_viewers() {
+        gst::init().unwrap();
+        let (_stream, receiver, direct) = change_camera_format(
+            gst::Caps::builder("video/x-raw")
+                .field("width", 640i32)
+                .field("height", 480i32)
+                .field("framerate", gst::Fraction::new(15, 1))
+                .build(),
+        );
+        receiver.expect_new_frame(
+            Duration::from_secs(10),
+            "the passthrough viewer stopped after a compatible format change",
+        );
+        assert!(!direct.is_closed(), "the passthrough viewer was closed");
+        let decoded = receiver
+            .pipeline
+            .by_name("output")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .current_caps()
+            .unwrap();
+        assert_eq!(
+            decoded.structure(0).unwrap().get::<i32>("width"),
+            Ok(640),
+            "the passthrough viewer did not get the new format"
+        );
+    }
+
+    #[test]
+    fn incompatible_camera_format_change_closes_only_passthrough_viewers() {
+        gst::init().unwrap();
+        // The browser was negotiated for at most 30 frames per second.
+        let (_stream, _receiver, direct) = change_camera_format(
+            gst::Caps::builder("video/x-raw")
+                .field("width", 320i32)
+                .field("height", 240i32)
+                .field("framerate", gst::Fraction::new(60, 1))
+                .build(),
+        );
+        wait_until_closed(&direct, "the passthrough viewer was not closed");
     }
 
     #[test]
