@@ -211,7 +211,7 @@ impl PersistentStore {
             secrets,
             known: RefCell::default(),
         };
-        store.cleanup()?;
+        store.cleanup();
         drop(lock);
         Ok(store)
     }
@@ -249,23 +249,46 @@ impl PersistentStore {
         Ok(file)
     }
 
-    fn cleanup(&self) -> Result<(), StorageError> {
+    fn queued_secrets(&self) -> Result<Vec<String>, StorageError> {
         let mut statement = self
             .db
             .prepare("SELECT secret_key FROM secret_cleanup")
             .map_err(|_| database_error())?;
-        let keys = statement
+        statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|_| database_error())?
             .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| database_error())
+    }
+
+    // Deletes one queued secret, then its queue entry.
+    fn retire(&self, key: &str) -> Result<(), StorageError> {
+        self.known.borrow_mut().remove(key);
+        self.secrets.delete(key)?;
+        self.db
+            .execute("DELETE FROM secret_cleanup WHERE secret_key = ?1", [key])
             .map_err(|_| database_error())?;
-        drop(statement);
+        Ok(())
+    }
+
+    // Queued secrets are never read again, so deleting them is best-effort: a
+    // locked keyring must not stop the library from loading. Keys that cannot
+    // be deleted stay queued and are retried later. Cleanup stops at the first
+    // failure so a locked keyring is asked only once.
+    fn cleanup(&self) {
+        let Ok(keys) = self.queued_secrets() else {
+            return;
+        };
         for key in keys {
-            self.known.borrow_mut().remove(&key);
-            self.secrets.delete(&key)?;
-            self.db
-                .execute("DELETE FROM secret_cleanup WHERE secret_key = ?1", [&key])
-                .map_err(|_| database_error())?;
+            if self.retire(&key).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn cleanup_all(&self) -> Result<(), StorageError> {
+        for key in self.queued_secrets()? {
+            self.retire(&key)?;
         }
         Ok(())
     }
@@ -299,7 +322,7 @@ impl PersistentStore {
     fn save(&mut self, source: Source, update: bool) -> Result<(), StorageError> {
         Self::validate_address(&source.address)?;
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup()?;
+        self.cleanup_all()?;
         let id = source.id.to_string();
         let old_key: Option<String> = self
             .db
@@ -392,7 +415,7 @@ impl PersistentStore {
             .map_err(|_| database_error())?;
         }
         tx.commit().map_err(|_| database_error())?;
-        self.cleanup().map_err(|_| error(
+        self.cleanup_all().map_err(|_| error(
             "Camera was saved, but an old password could not be removed. Unlock GNOME Keyring and reopen the library"
         ))?;
         Ok(())
@@ -402,7 +425,7 @@ impl PersistentStore {
 impl SourceStore for PersistentStore {
     fn list(&self) -> Result<Vec<Source>, StorageError> {
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup()?;
+        self.cleanup();
         let mut statement = self.db.prepare(
             "SELECT id, name, address, username, model, serial, selected_profile, secret_key FROM sources"
         ).map_err(|_| database_error())?;
@@ -479,7 +502,7 @@ impl SourceStore for PersistentStore {
 
     fn remove(&mut self, id: u64) -> Result<(), StorageError> {
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup()?;
+        self.cleanup_all()?;
         let tx = self.db.transaction().map_err(|_| database_error())?;
         let id = id.to_string();
         let key: Option<String> = tx
@@ -498,7 +521,7 @@ impl SourceStore for PersistentStore {
                 .map_err(|_| database_error())?;
         }
         tx.commit().map_err(|_| database_error())?;
-        self.cleanup().map_err(|_| error(
+        self.cleanup_all().map_err(|_| error(
             "Camera was removed, but its password could not be removed. Unlock GNOME Keyring and reopen the library"
         ))?;
         Ok(())
@@ -682,7 +705,12 @@ mod tests {
         assert!(message.contains("was saved"));
         assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
         drop(store);
-        assert!(PersistentStore::open_at(dir.path(), Box::new(secrets.clone())).is_err());
+        // The keyring still refuses the deletion: the library opens and loads,
+        // and the old secret stays queued.
+        let store = persistent(dir.path(), &secrets);
+        assert_eq!(store.list().unwrap()[0].password, "new");
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
+        drop(store);
         secrets.0.lock().unwrap().fail_delete = false;
         let mut store = persistent(dir.path(), &secrets);
         assert_eq!(store.list().unwrap()[0].password, "new");
@@ -695,6 +723,33 @@ mod tests {
         let store = persistent(dir.path(), &secrets);
         assert!(store.list().unwrap().is_empty());
         assert!(secrets.0.lock().unwrap().values.is_empty());
+    }
+
+    #[test]
+    fn pending_cleanup_does_not_block_opening_or_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        store.insert(source(1, "user", "kept")).unwrap();
+        store.insert(source(2, "user", "removed")).unwrap();
+        secrets.0.lock().unwrap().fail_delete = true;
+        assert!(store.remove(2).is_err());
+        let queued = store.queued_secrets().unwrap();
+        assert_eq!(queued.len(), 1);
+        drop(store);
+
+        // Each open and list retries the deletion; a failure leaves it queued.
+        let store = persistent(dir.path(), &secrets);
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(cameras[0].password, "kept");
+        assert_eq!(store.queued_secrets().unwrap(), queued);
+        assert!(secrets.0.lock().unwrap().values.contains_key(&queued[0]));
+
+        secrets.0.lock().unwrap().fail_delete = false;
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(store.queued_secrets().unwrap().is_empty());
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 1);
     }
 
     #[test]
