@@ -25,6 +25,10 @@ pub struct Source {
     /// Updating such a source keeps its secret missing until new credentials
     /// are saved with this flag cleared.
     pub needs_credentials: bool,
+    /// The saved address fails validation, for example because an older
+    /// version stored it. The source still loads so it can be corrected or
+    /// removed; saving it fails until the address is valid.
+    pub invalid_address: bool,
 }
 
 impl Source {
@@ -446,14 +450,14 @@ impl SourceStore for PersistentStore {
         for row in rows {
             let (id, name, address, username, model, serial, selected_profile, key) =
                 row.map_err(|_| database_error())?;
-            Self::validate_address(&address)?;
-            // A missing secret affects only this camera; an unreachable keyring
+            // An invalid address or a missing secret affects only this camera; an unreachable keyring
             // still fails the whole load so a retry can recover every password.
             let password = self.secrets.get(&key)?;
             if let Some(password) = &password {
                 known.insert(key, password.clone());
             }
             let needs_credentials = password.is_none();
+            let invalid_address = Self::validate_address(&address).is_err();
             let password = password.unwrap_or_default();
             let mut profiles = self.db.prepare(
                 "SELECT token, name, width, height, codec, audio_codec FROM profiles WHERE source_id=?1 ORDER BY position"
@@ -483,6 +487,7 @@ impl SourceStore for PersistentStore {
                 profiles,
                 selected_profile,
                 needs_credentials,
+                invalid_address,
             });
         }
         sources.sort_by_key(|source| source.id);
@@ -968,6 +973,61 @@ mod tests {
     }
 
     #[test]
+    fn invalid_stored_address_marks_only_that_source_and_can_be_fixed_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        for id in 1..=3 {
+            store
+                .insert(source(id, "user", &format!("password-{id}")))
+                .unwrap();
+        }
+        // An address that current validation rejects, as an older version could store.
+        let invalid = "http://user:password@camera-2/";
+        let set_address = |store: &PersistentStore, id: u64, address: &str| {
+            store
+                .db
+                .execute(
+                    "UPDATE sources SET address=?2 WHERE id=?1",
+                    [id.to_string(), address.into()],
+                )
+                .unwrap();
+        };
+        set_address(&store, 2, invalid);
+        set_address(&store, 3, "");
+        drop(store);
+
+        let mut store = persistent(dir.path(), &secrets);
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 3);
+        for camera in &cameras {
+            assert_eq!(camera.invalid_address, camera.id != 1);
+            assert!(!camera.needs_credentials);
+            assert_eq!(camera.password, format!("password-{}", camera.id));
+        }
+        assert_eq!(cameras[1].address, invalid);
+
+        // Saving keeps rejecting the address until it is corrected.
+        let mut camera = cameras[1].clone();
+        camera.selected_profile = Some("profile".into());
+        let message = store.update(camera.clone()).err().unwrap().to_string();
+        assert!(message.contains("Remove credentials"));
+        assert!(!message.contains("password@"));
+        camera.address = "http://camera-2/".into();
+        store.update(camera).unwrap();
+        let camera = store.list().unwrap().remove(1);
+        assert!(!camera.invalid_address);
+        assert_eq!(camera.address, "http://camera-2/");
+        assert_eq!(camera.selected_profile.as_deref(), Some("profile"));
+
+        // A source with an invalid address can be removed.
+        store.remove(3).unwrap();
+        let ids: Vec<_> = store.list().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
+    }
+
+    #[test]
     fn metadata_updates_keep_the_secret_without_touching_the_keyring() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = FakeSecrets::default();
@@ -1032,6 +1092,7 @@ mod tests {
             profiles: Vec::new(),
             selected_profile: None,
             needs_credentials: false,
+            invalid_address: false,
         }
     }
 
