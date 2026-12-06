@@ -3,4 +3,4 @@ members = ["crates/app", "crates/onvif", "crates/recording", "crates/web-media"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
