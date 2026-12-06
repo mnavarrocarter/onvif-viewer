@@ -120,18 +120,17 @@ pub async fn connect(address: &str, username: &str, password: &str) -> Result<Ca
     .await?;
     let (media_url, media_namespace) = parse_services(&services_xml, &device_url)?;
     let ptz_url = parse_ptz_service(&services_xml, &device_url)?;
-    let (prefix, namespace) = if media_namespace == MEDIA {
-        ("trt", MEDIA)
+    let namespace = if media_namespace == MEDIA {
+        MEDIA
     } else {
-        ("tr2", MEDIA2)
+        MEDIA2
     };
-    let profiles_body = format!("<{prefix}:GetProfiles/>");
     let profiles_xml = request(
         &client,
         &media_url,
         namespace,
         "GetProfiles",
-        &profiles_body,
+        profiles_request(namespace),
         username,
         password,
     )
@@ -292,6 +291,16 @@ impl Camera {
             return Err(error("Camera returned a stream URI that is not RTSP"));
         }
         Ok(uri)
+    }
+}
+
+/// Media2 returns only profile names and tokens unless configurations are
+/// requested by type, so ask for all of them.
+fn profiles_request(namespace: &str) -> &'static str {
+    if namespace == MEDIA {
+        "<trt:GetProfiles/>"
+    } else {
+        "<tr2:GetProfiles><tr2:Type>All</tr2:Type></tr2:GetProfiles>"
     }
 }
 
@@ -817,6 +826,24 @@ mod tests {
         );
         assert_eq!(descendant_text(token, "Nonce").as_deref(), Some("bm9uY2U="));
         assert!(!xml.contains("verySecret"));
+    }
+
+    #[test]
+    fn media2_profiles_request_asks_for_all_configurations() {
+        assert_eq!(profiles_request(MEDIA), "<trt:GetProfiles/>");
+        let media2 = profiles_request(MEDIA2);
+        let xml = envelope(media2, "user", "password", b"nonce", "2020-01-01T00:00:00Z");
+        let doc = Document::parse(&xml).unwrap();
+        let request = doc
+            .descendants()
+            .find(|n| n.has_tag_name((MEDIA2, "GetProfiles")))
+            .unwrap();
+        let types: Vec<_> = request
+            .children()
+            .filter(|n| n.has_tag_name((MEDIA2, "Type")))
+            .map(|n| n.text().unwrap())
+            .collect();
+        assert_eq!(types, ["All"]);
     }
 
     #[test]
