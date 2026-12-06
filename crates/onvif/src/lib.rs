@@ -1223,10 +1223,10 @@ fn parse_profiles(xml: &str, namespace: &str) -> Result<Vec<Profile>, Error> {
 }
 
 fn parse_profile(profile: Node<'_, '_>) -> Option<Profile> {
+    // Keep the token exactly as sent: the camera expects it back unchanged.
     let token = profile
         .attribute("token")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
+        .filter(|s| !s.trim().is_empty())?
         .to_owned();
     // The profile's own name is a direct child; configurations have names too.
     let name = profile
@@ -1590,6 +1590,21 @@ mod tests {
         );
         let empty = soap("<m:GetProfilesResponse/>");
         assert!(parse_profiles(&empty, MEDIA).unwrap().is_empty());
+    }
+
+    #[test]
+    fn profile_tokens_are_kept_as_sent() {
+        let xml = soap(
+            "<m:GetProfilesResponse><m:Profiles token=' main '><t:Name>Main</t:Name><t:PTZConfiguration token='ptz'/></m:Profiles><m:Profiles token='  '><t:Name>Blank</t:Name></m:Profiles></m:GetProfilesResponse>",
+        );
+        let profiles = parse_profiles(&xml, MEDIA).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].token, " main ");
+        let configurations = parse_ptz_configurations(&xml, MEDIA).unwrap();
+        assert_eq!(
+            configurations.get(&profiles[0].token).map(String::as_str),
+            Some("ptz")
+        );
     }
 
     #[test]
