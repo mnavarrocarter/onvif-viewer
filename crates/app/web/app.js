@@ -5,6 +5,8 @@ const message = document.querySelector('#message');
 const refresh = document.querySelector('#refresh');
 let tiles = [];
 let refreshGeneration = 0;
+// A 'disconnected' WebRTC connection often recovers by itself.
+const DISCONNECT_GRACE_MS = 5000;
 
 async function request(url, options = {}) {
   const response = await fetch(url, { credentials: 'same-origin', ...options });
@@ -190,6 +192,7 @@ function cameraTile(camera) {
     video.srcObject = null;
     if (session) {
       clearInterval(session.heartbeat);
+      clearTimeout(session.disconnectTimer);
       session.pc.close();
       if (session.id && keepalive) {
         // Send this now: behind queued pan/tilt requests it might never be sent,
@@ -211,7 +214,10 @@ function cameraTile(camera) {
     let session;
     try {
       pc = new RTCPeerConnection();
-      session = { pc, token: profile.token, id: null, ptzQueue: Promise.resolve(), ptzPending: 0, heartbeat: null };
+      session = {
+        pc, token: profile.token, id: null, ptzQueue: Promise.resolve(), ptzPending: 0,
+        heartbeat: null, disconnectTimer: null,
+      };
       current = session;
       update(); setStatus('Connecting…');
       pc.addTransceiver('video', { direction: 'recvonly' });
@@ -223,12 +229,25 @@ function cameraTile(camera) {
         stream.addTrack(event.track);
         video.play().catch(error => { if (current === session) setStatus(`Playback: ${error.message}`, true); });
       });
+      const connectionLost = state => {
+        if (current !== session) return;
+        stop(); setStatus(`Connection ${state}`, true);
+      };
       pc.addEventListener('connectionstatechange', () => {
         if (current !== session) return;
-        if (pc.connectionState === 'connected') setStatus('Playing');
-        if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
-          const state = pc.connectionState;
-          stop(); setStatus(`Connection ${state}`, true);
+        const state = pc.connectionState;
+        clearTimeout(session.disconnectTimer);
+        session.disconnectTimer = null;
+        if (state === 'connected') {
+          setStatus('Playing');
+        } else if (state === 'disconnected') {
+          setStatus('Connection interrupted, waiting…');
+          session.disconnectTimer = setTimeout(() => {
+            session.disconnectTimer = null;
+            if (pc.connectionState === 'disconnected') connectionLost('lost');
+          }, DISCONNECT_GRACE_MS);
+        } else if (state === 'failed' || state === 'closed') {
+          connectionLost(state);
         }
       });
       await pc.setLocalDescription(await pc.createOffer());
