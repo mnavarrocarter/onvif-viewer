@@ -8,6 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -54,6 +58,21 @@ struct App {
     ptz: Arc<PtzLeases>,
 }
 
+/// Bounds on what clients can hold open, so idle or slow connections cannot exhaust
+/// the server.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// A connection must send a complete request head within this time, including
+    /// while it sits idle between keep-alive requests.
+    header_read_timeout: Duration,
+    /// Further connections wait in the listen backlog until one closes.
+    max_connections: usize,
+}
+const LIMITS: Limits = Limits {
+    header_read_timeout: Duration::from_secs(10),
+    max_connections: 64,
+};
+
 pub struct Server {
     stop: Option<oneshot::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -70,6 +89,9 @@ impl Drop for Server {
 }
 
 pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
+    start_with(config, sources, LIMITS)
+}
+fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server, String> {
     crate::web_config::validate(&config).map_err(|e| e.to_string())?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, config.port))
         .map_err(|e| format!("Cannot bind LAN viewer port {}: {e}", config.port))?;
@@ -143,7 +165,7 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
                         }
                     }
                 });
-                tokio::select! { _ = axum::serve(listener, router) => {}, _ = stopped => {} }
+                serve(listener, router, limits, stopped).await;
                 // Unlike `remove_session`, wait here: the runtime and any background
                 // tasks end with this function.
                 let sessions: Vec<_> = app.sessions.lock().await.drain().collect();
@@ -158,6 +180,48 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, String> {
         stop: Some(stop),
         worker: Some(worker),
     })
+}
+
+/// Serves HTTP/1.1 until `stopped` resolves. Unlike `axum::serve`, this bounds how
+/// long a client may take to send a request head and how many connections it may hold.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    limits: Limits,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout);
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let permit = tokio::select! {
+            permit = slots.clone().acquire_owned() => permit.expect("the semaphore is never closed"),
+            _ = &mut stopped => break,
+        };
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    // For example EMFILE: back off rather than spin.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            _ = &mut stopped => break,
+        };
+        let connection = http.serve_connection(
+            TokioIo::new(stream),
+            TowerToHyperService::new(router.clone()),
+        );
+        connections.spawn(async move {
+            let _ = connection.await;
+            drop(permit);
+        });
+        // Reap finished connections so the set does not grow without bound.
+        while connections.try_join_next().is_some() {}
+    }
 }
 
 async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -545,12 +609,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn listener_authenticates_assets_and_rejects_rebinding_and_cross_origin() {
+    fn test_server(limits: Limits) -> (Server, u16) {
         let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
-        let server = start(
+        let server = start_with(
             Config {
                 enabled: true,
                 port,
@@ -558,8 +621,69 @@ mod tests {
                 password: "pass".into(),
             },
             Arc::new(RwLock::new(Vec::new())),
+            limits,
         )
         .unwrap();
+        (server, port)
+    }
+    fn authorized_get(port: u16) -> String {
+        format!(
+            "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    #[test]
+    fn slow_request_heads_are_disconnected() {
+        let (server, port) = test_server(Limits {
+            header_read_timeout: Duration::from_millis(300),
+            ..LIMITS
+        });
+        let started = Instant::now();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(b"GET /app.js HTTP/1.1\r\nHost: ").unwrap();
+        let mut response = Vec::new();
+        // The server closes the connection instead of waiting for the rest.
+        let _ = socket.read_to_end(&mut response);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // An idle connection that never sends anything is closed as well.
+        let started = Instant::now();
+        let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = idle.read_to_end(&mut response);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        drop(server);
+    }
+
+    #[test]
+    fn connections_beyond_the_limit_wait_for_a_free_slot() {
+        let (server, port) = test_server(Limits {
+            max_connections: 2,
+            ..LIMITS
+        });
+        let first = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _second = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut third = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        third.write_all(authorized_get(port).as_bytes()).unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut response = Vec::new();
+        assert!(third.read_to_end(&mut response).is_err() && response.is_empty());
+        drop(first);
+        third
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        third.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        drop(server);
+    }
+
+    #[test]
+    fn listener_authenticates_assets_and_rejects_rebinding_and_cross_origin() {
+        let (server, port) = test_server(LIMITS);
         let get = |host: String, auth: &str| {
             format!("GET /app.js HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n")
         };

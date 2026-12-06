@@ -85,10 +85,18 @@ mod tests {
         assert!(!authenticate(None, "user", "pass"));
         // user:pas, user:passw and use:pass differ only in length.
         assert!(!authenticate(Some("Basic dXNlcjpwYXM="), "user", "pass"));
-        assert!(!authenticate(Some("Basic dXNlcjpwYXNzdw=="), "user", "pass"));
+        assert!(!authenticate(
+            Some("Basic dXNlcjpwYXNzdw=="),
+            "user",
+            "pass"
+        ));
         assert!(!authenticate(Some("Basic dXNlOnBhc3M="), "user", "pass"));
         // A password may itself contain a colon.
-        assert!(authenticate(Some("Basic dXNlcjpwYTpzcw=="), "user", "pa:ss"));
+        assert!(authenticate(
+            Some("Basic dXNlcjpwYTpzcw=="),
+            "user",
+            "pa:ss"
+        ));
     }
 
     #[test]
