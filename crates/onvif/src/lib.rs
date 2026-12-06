@@ -30,6 +30,8 @@ pub struct Error {
 enum ErrorKind {
     /// The camera could not be reached, or stopped answering.
     Network,
+    /// The camera rejected the credentials.
+    Authentication,
     Other,
 }
 
@@ -181,16 +183,7 @@ async fn camera_time(
 pub async fn connect(address: &str, username: &str, password: &str) -> Result<Camera, Error> {
     let session = Session::open(address, username, password).await?;
     let information = fetch_device_information(&session).await?;
-    let services_xml = session
-        .request(
-            &session.device_url,
-            DEVICE,
-            "GetServices",
-            "<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>",
-        )
-        .await?;
-    let (media_url, media_namespace) = parse_services(&services_xml, &session.device_url)?;
-    let ptz_url = parse_ptz_service(&services_xml, &session.device_url)?;
+    let ((media_url, media_namespace), ptz_url) = discover_services(&session).await?;
     let namespace = if media_namespace == MEDIA {
         MEDIA
     } else {
@@ -334,6 +327,37 @@ impl Camera {
     }
 }
 
+/// Find the media and pan/tilt services. Cameras that do not implement
+/// GetServices, which older ONVIF versions made optional, are asked for
+/// their capabilities instead.
+async fn discover_services(session: &Session) -> Result<((Url, &'static str), Option<Url>), Error> {
+    let base = &session.device_url;
+    let services = session
+        .request(
+            base,
+            DEVICE,
+            "GetServices",
+            "<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>",
+        )
+        .await
+        .and_then(|xml| Ok((parse_services(&xml, base)?, parse_ptz_service(&xml, base)?)));
+    match services {
+        Err(error) if error.kind == ErrorKind::Other => {
+            let xml = session
+                .request(
+                    base,
+                    DEVICE,
+                    "GetCapabilities",
+                    "<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>",
+                )
+                .await
+                .map_err(|_| error)?;
+            parse_capabilities(&xml, base)
+        }
+        services => services,
+    }
+}
+
 /// Media2 returns only profile names and tokens unless configurations are
 /// requested by type, so ask for all of them.
 fn profiles_request(namespace: &str) -> &'static str {
@@ -456,9 +480,7 @@ async fn post(
         })?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(error(
-            "Camera rejected authentication; check the username, password, and camera clock",
-        ));
+        return Err(authentication_error());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -474,11 +496,9 @@ async fn post(
     let text = String::from_utf8(bytes)
         .map_err(|_| error("Camera returned a response that is not UTF-8 XML"))?;
     if let Ok(doc) = Document::parse(&text)
-        && doc.descendants().any(|n| n.has_tag_name((SOAP, "Fault")))
+        && let Some(fault) = doc.descendants().find(|n| n.has_tag_name((SOAP, "Fault")))
     {
-        return Err(error(
-            "Camera returned an ONVIF fault; check credentials, camera clock, and service support",
-        ));
+        return Err(fault_error(fault));
     }
     if !status.is_success() {
         return Err(Error {
@@ -489,6 +509,52 @@ async fn post(
         });
     }
     Ok(text)
+}
+
+fn authentication_error() -> Error {
+    Error {
+        message: "Camera rejected authentication; check the username, password, and camera clock"
+            .to_owned(),
+        kind: ErrorKind::Authentication,
+    }
+}
+
+/// Map a SOAP fault to a fixed message by its code and subcodes. The camera's
+/// own fault text is never shown, because it may echo request details.
+fn fault_error(fault: Node<'_, '_>) -> Error {
+    // Subcodes are qualified names such as ter:NotAuthorized; cameras do not
+    // agree on the prefixes or even the namespaces, so compare local names.
+    let codes: Vec<&str> = fault
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Value")
+        .filter_map(|n| n.text())
+        .map(|code| code.trim().rsplit(':').next().unwrap_or_default())
+        .collect();
+    let has = |names: &[&str]| codes.iter().any(|code| names.contains(code));
+    if has(&["MessageExpired"]) {
+        error("Camera rejected the request time; check the camera clock")
+    } else if has(&[
+        "NotAuthorized",
+        "FailedAuthentication",
+        "InvalidSecurity",
+        "InvalidSecurityToken",
+        "SecurityTokenUnavailable",
+        "FailedCheck",
+    ]) {
+        authentication_error()
+    } else if has(&[
+        "ActionNotSupported",
+        "OptionalActionNotImplemented",
+        "NoSuchService",
+    ]) {
+        error("Camera does not support this ONVIF operation")
+    } else if has(&["NoProfile", "NoPTZProfile", "NoConfig", "NoEntity"]) {
+        error("Camera no longer has the requested profile or configuration")
+    } else {
+        error(
+            "Camera returned an ONVIF fault; check credentials, camera clock, and service support",
+        )
+    }
 }
 
 fn parse_document(xml: &str) -> Result<Document<'_>, Error> {
@@ -537,6 +603,27 @@ fn parse_information(xml: &str) -> Result<DeviceInformation, Error> {
         firmware_version: field("FirmwareVersion")?,
         serial_number: field("SerialNumber")?,
     })
+}
+
+/// Media and pan/tilt addresses from GetCapabilities, which lists only the
+/// original media service.
+fn parse_capabilities(xml: &str, base: &Url) -> Result<((Url, &'static str), Option<Url>), Error> {
+    let doc = parse_document(xml)?;
+    let response = response_node(&doc, DEVICE, "GetCapabilitiesResponse")?;
+    let capabilities = response
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Capabilities")
+        .ok_or_else(|| error("Camera did not report its capabilities"))?;
+    let address = |name: &str| {
+        let service = capabilities
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == name)?;
+        let url = base.join(&descendant_text(service, "XAddr")?).ok()?;
+        validate_service_url(&url).is_ok().then_some(url)
+    };
+    let media = address("Media")
+        .ok_or_else(|| error("Camera did not advertise a usable ONVIF media service"))?;
+    Ok(((media, MEDIA), address("PTZ")))
 }
 
 fn parse_camera_time(xml: &str) -> Option<chrono::DateTime<Utc>> {
@@ -954,6 +1041,64 @@ mod tests {
         assert_eq!(types, ["All"]);
     }
 
+    fn fault(codes: &str) -> String {
+        soap(&format!(
+            "<s:Fault xmlns:ter='http://www.onvif.org/ver10/error'><s:Code>{codes}</s:Code><s:Reason><s:Text xml:lang='en'>secret detail</s:Text></s:Reason></s:Fault>"
+        ))
+    }
+
+    #[test]
+    fn faults_map_known_subcodes_to_fixed_messages() {
+        let message = |codes: &str| {
+            let xml = fault(codes);
+            let doc = Document::parse(&xml).unwrap();
+            let node = doc
+                .descendants()
+                .find(|n| n.has_tag_name((SOAP, "Fault")))
+                .unwrap();
+            let error = fault_error(node);
+            assert!(!error.to_string().contains("secret"));
+            (error.kind, error.to_string())
+        };
+        let (kind, _) = message(
+            "<s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized</s:Value></s:Subcode>",
+        );
+        assert_eq!(kind, ErrorKind::Authentication);
+        let (kind, text) = message(
+            "<s:Value>s:Receiver</s:Value><s:Subcode><s:Value>ter:ActionNotSupported</s:Value></s:Subcode>",
+        );
+        assert_eq!(kind, ErrorKind::Other);
+        assert_eq!(text, "Camera does not support this ONVIF operation");
+        let (_, text) = message(
+            "<s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:InvalidArgVal</s:Value><s:Subcode><s:Value>ter:NoProfile</s:Value></s:Subcode></s:Subcode>",
+        );
+        assert_eq!(
+            text,
+            "Camera no longer has the requested profile or configuration"
+        );
+        let (_, text) = message("<s:Value> wsse:MessageExpired </s:Value>");
+        assert!(text.contains("clock"));
+        let (kind, text) = message("<s:Value>s:Receiver</s:Value>");
+        assert_eq!(kind, ErrorKind::Other);
+        assert!(text.starts_with("Camera returned an ONVIF fault"));
+    }
+
+    #[test]
+    fn capabilities_provide_media_and_ptz_addresses() {
+        let base = Url::parse("http://camera/onvif/device_service").unwrap();
+        let xml = soap(
+            "<d:GetCapabilitiesResponse><d:Capabilities><t:Device><t:XAddr>http://camera/onvif/device_service</t:XAddr></t:Device><t:Media><t:XAddr>/onvif/media</t:XAddr></t:Media><t:PTZ><t:XAddr>http://camera/onvif/ptz</t:XAddr></t:PTZ></d:Capabilities></d:GetCapabilitiesResponse>",
+        );
+        let ((media, namespace), ptz) = parse_capabilities(&xml, &base).unwrap();
+        assert_eq!(media.as_str(), "http://camera/onvif/media");
+        assert_eq!(namespace, MEDIA);
+        assert_eq!(ptz.unwrap().as_str(), "http://camera/onvif/ptz");
+        let no_media = soap(
+            "<d:GetCapabilitiesResponse><d:Capabilities><t:PTZ><t:XAddr>/ptz</t:XAddr></t:PTZ></d:Capabilities></d:GetCapabilitiesResponse>",
+        );
+        assert!(parse_capabilities(&no_media, &base).is_err());
+    }
+
     #[test]
     fn service_selection_prefers_media1_and_resolves_relative_addresses() {
         let xml = soap(&format!(
@@ -1218,6 +1363,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_network());
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_capabilities_when_services_are_not_supported() {
+        let unsupported = fault(
+            "<s:Value>s:Receiver</s:Value><s:Subcode><s:Value>ter:ActionNotSupported</s:Value></s:Subcode>",
+        );
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            Exchange {
+                status: "500 Internal Server Error",
+                ..reply("GetServices", unsupported)
+            },
+            reply(
+                "GetCapabilities",
+                soap(
+                    "<d:GetCapabilitiesResponse><d:Capabilities><t:Media><t:XAddr>/media</t:XAddr></t:Media></d:Capabilities></d:GetCapabilitiesResponse>",
+                ),
+            ),
+            reply(
+                "GetProfiles",
+                soap(
+                    "<m:GetProfilesResponse><m:Profiles token='main'><t:Name>Main</t:Name></m:Profiles></m:GetProfilesResponse>",
+                ),
+            ),
+        ]);
+        let camera = connect(&address, "user", "password").await.unwrap();
+        assert_eq!(camera.profiles[0].token, "main");
+        assert!(camera.ptz_url.is_none());
+        let received = server.join().unwrap();
+        assert!(received[4].headers.starts_with("POST /media "));
+    }
+
+    #[tokio::test]
+    async fn authentication_faults_do_not_fall_back() {
+        let denied = fault(
+            "<s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized</s:Value></s:Subcode>",
+        );
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            Exchange {
+                status: "400 Bad Request",
+                ..reply("GetServices", denied)
+            },
+        ]);
+        let Err(error) = connect(&address, "user", "password").await else {
+            panic!("connected despite an authentication fault");
+        };
+        assert_eq!(error.kind, ErrorKind::Authentication);
+        server.join().unwrap();
     }
 
     #[tokio::test]

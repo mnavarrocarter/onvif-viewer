@@ -187,6 +187,18 @@ pub(crate) fn connection_error(error: &onvif::Error) -> &'static str {
         "Camera rejected authentication; check the username, password, and camera clock" => {
             "Camera rejected authentication. Check the username, password, and camera clock."
         }
+        "Camera rejected the request time; check the camera clock" => {
+            "Camera rejected the request time. Check the camera clock."
+        }
+        "Camera does not support this ONVIF operation" => {
+            "The camera does not support a required ONVIF operation."
+        }
+        "Camera did not advertise a usable ONVIF media service" => {
+            "The camera did not report a usable ONVIF media service."
+        }
+        "Camera returned no valid media profiles" => {
+            "The camera did not report any valid media profiles."
+        }
         "Camera returned an ONVIF fault; check credentials, camera clock, and service support" => {
             "Camera returned an ONVIF fault. Check the credentials, camera clock, and ONVIF support."
         }
