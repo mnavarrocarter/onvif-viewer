@@ -324,6 +324,7 @@ async fn open_session(State(app): State<Arc<App>>, Json(body): Json<Open>) -> Re
         .iter()
         .any(|source| same_web_source(source, &saved_source))
     {
+        drop_blocking((stream, peer, permit));
         return failure("Camera configuration changed while connecting");
     }
     app.sessions.lock().await.insert(
@@ -342,11 +343,17 @@ async fn open_session(State(app): State<Arc<App>>, Json(body): Json<Open>) -> Re
     );
     Json(json!({"id":id,"answer":answer})).into_response()
 }
+/// Drops `value` on a blocking worker thread. Dropping a `web_media` stream or peer
+/// tears down GStreamer elements and can block for seconds, which would stall every
+/// request on the server's single-threaded runtime.
+fn drop_blocking<T: Send + 'static>(value: T) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || drop(value))
+}
 async fn remove_session(app: &App, id: &str) {
     let session = app.sessions.lock().await.remove(id);
     app.ptz.stop_session(id).await;
     if let Some(session) = session {
-        let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+        let _ = drop_blocking(session).await;
     }
 }
 async fn close_session(State(app): State<Arc<App>>, Path(id): Path<String>) -> StatusCode {
