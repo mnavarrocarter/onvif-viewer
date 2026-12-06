@@ -3,6 +3,7 @@ mod finalize;
 mod grid_playback;
 mod ptz;
 mod ptz_lease;
+mod reconnect;
 mod settings;
 mod storage;
 mod timer;

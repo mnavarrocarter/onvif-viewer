@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use adw::{glib, gtk};
@@ -9,6 +9,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use tokio::sync::watch;
 
+use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
 
 const RTSP_LATENCY_MS: u32 = 500;
@@ -33,7 +34,12 @@ enum Response {
 }
 
 struct State {
+    /// Whether the user wants the tile to play. It stays set while the
+    /// stream waits to reconnect.
     playing: bool,
+    /// When to reconnect a stream that ended or failed.
+    retry_at: Option<Instant>,
+    backoff: Backoff,
     muted: bool,
     volume: f64,
     cancel: Option<watch::Sender<bool>>,
@@ -106,6 +112,8 @@ impl GridPlayback {
             capture_polling: Cell::new(false),
             state: RefCell::new(State {
                 playing: false,
+                retry_at: None,
+                backoff: Backoff::default(),
                 muted: true,
                 volume: 1.0,
                 cancel: None,
@@ -523,7 +531,12 @@ impl GridPlayback {
         if let Some(source) = self.state.borrow_mut().poll_source.take() {
             source.remove();
         }
-        self.state.borrow_mut().playing = true;
+        {
+            let mut state = self.state.borrow_mut();
+            state.playing = true;
+            state.retry_at = None;
+            state.backoff.reset();
+        }
         if !self.connect_camera() {
             return;
         }
@@ -542,7 +555,10 @@ impl GridPlayback {
             source.remove();
         }
         self.clear_playback();
-        self.state.borrow_mut().playing = false;
+        let mut state = self.state.borrow_mut();
+        state.playing = false;
+        state.retry_at = None;
+        drop(state);
         self.status.set_text("Stopped");
         self.status.set_visible(true);
     }
@@ -587,6 +603,10 @@ impl GridPlayback {
         *self.source.borrow_mut() = source;
         if reconnect && self.is_playing() {
             self.clear_playback();
+            let mut state = self.state.borrow_mut();
+            state.retry_at = None;
+            state.backoff.reset();
+            drop(state);
             self.connect_camera();
         }
     }
@@ -609,10 +629,28 @@ impl GridPlayback {
         self.update_capture_buttons();
     }
 
+    /// Stops playback for a failure that retrying cannot fix.
     fn fail(&self, message: &str) {
         self.clear_playback();
-        self.state.borrow_mut().playing = false;
+        let mut state = self.state.borrow_mut();
+        state.playing = false;
+        state.retry_at = None;
+        drop(state);
         self.status.set_text(message);
+        self.status.set_visible(true);
+    }
+
+    /// Closes a stream that ended or failed and reconnects it later, as long
+    /// as the tile should still play.
+    fn retry_later(&self, message: &str) {
+        self.clear_playback();
+        let now = Instant::now();
+        let mut state = self.state.borrow_mut();
+        let delay = state.backoff.next_delay(now);
+        state.retry_at = Some(now + delay);
+        drop(state);
+        self.status
+            .set_text(&reconnect::waiting_message(message, delay));
         self.status.set_visible(true);
     }
 
@@ -682,23 +720,21 @@ impl GridPlayback {
         true
     }
 
-    fn start_player(&self, uri: &str) -> Result<(), &'static str> {
-        gst::init().map_err(|_| "Could not initialize GStreamer.")?;
+    fn start_player(&self, uri: &str) -> Result<(), StartError> {
+        gst::init().map_err(|_| StartError::setup("Could not initialize GStreamer."))?;
         let source = self.source.borrow();
         let username = source.username.clone();
         let password = source.password.clone();
         drop(source);
-        let mut uri =
-            url::Url::parse(uri).map_err(|_| "The camera returned an invalid stream URI.")?;
+        let invalid = || StartError::temporary("The camera returned an invalid stream URI.");
+        let mut uri = url::Url::parse(uri).map_err(|_| invalid())?;
         if !uri.username().is_empty() || uri.password().is_some() {
-            uri.set_password(None)
-                .map_err(|_| "The camera returned an invalid stream URI.")?;
-            uri.set_username("")
-                .map_err(|_| "The camera returned an invalid stream URI.")?;
+            uri.set_password(None).map_err(|_| invalid())?;
+            uri.set_username("").map_err(|_| invalid())?;
         }
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .build()
-            .map_err(|_| "The GStreamer GTK4 video sink is not installed.")?;
+            .map_err(|_| StartError::setup("The GStreamer GTK4 video sink is not installed."))?;
         let paintable = sink.property::<gtk::gdk::Paintable>("paintable");
         let state = self.state.borrow();
         let player = gst::ElementFactory::make("playbin")
@@ -707,7 +743,7 @@ impl GridPlayback {
             .property("volume", state.volume)
             .property("mute", state.muted)
             .build()
-            .map_err(|_| "The GStreamer playback plugin is not installed.")?;
+            .map_err(|_| StartError::setup("The GStreamer playback plugin is not installed."))?;
         drop(state);
         player.connect("source-setup", false, move |values| {
             if let Ok(source) = values[1].get::<gst::Element>() {
@@ -733,7 +769,9 @@ impl GridPlayback {
                 let _ = player.set_state(gst::State::Null);
             });
             self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            return Err("Could not start the stream. Check the camera and GStreamer plugins.");
+            return Err(StartError::temporary(
+                "Could not start the stream. Check the camera and GStreamer plugins.",
+            ));
         }
         self.state.borrow_mut().player = Some(player);
         self.state.borrow_mut().stream_uri = Some(uri.to_string());
@@ -759,32 +797,48 @@ impl GridPlayback {
                 match response {
                     Response::Stream(uri) => match self.start_player(&uri) {
                         Ok(()) => self.status.set_visible(false),
-                        Err(message) => self.fail(message),
+                        Err(error) if error.retry => self.retry_later(error.message),
+                        Err(error) => self.fail(error.message),
                     },
-                    Response::Failed(message) => self.fail(&message),
+                    Response::Failed(message) => self.retry_later(&message),
                 }
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.fail("Camera connection ended unexpectedly.");
+                self.retry_later("Camera connection ended unexpectedly.");
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
-        let bus = self
-            .state
-            .borrow()
-            .player
-            .as_ref()
-            .and_then(|player| player.bus());
-        if let Some(bus) = bus {
+        let player = self.state.borrow().player.clone();
+        if let Some(bus) = player.as_ref().and_then(|player| player.bus()) {
             while let Some(message) = bus.pop() {
-                if matches!(
-                    message.view(),
-                    gst::MessageView::Error(_) | gst::MessageView::Eos(_)
-                ) {
-                    self.fail("The stream ended or could not be played. Check the camera and GStreamer plugins.");
-                    break;
+                match message.view() {
+                    gst::MessageView::Error(_) | gst::MessageView::Eos(_) => {
+                        self.retry_later("The stream ended or could not be played.");
+                        break;
+                    }
+                    gst::MessageView::StateChanged(change)
+                        if change.current() == gst::State::Playing
+                            && change.src() == player.as_ref().map(|p| p.upcast_ref()) =>
+                    {
+                        self.state.borrow_mut().backoff.playing(Instant::now());
+                    }
+                    _ => {}
                 }
             }
+        }
+        let reconnect = {
+            let mut state = self.state.borrow_mut();
+            let due = state.playing
+                && state.retry_at.is_some_and(|at| Instant::now() >= at)
+                && state.cancel.is_none()
+                && state.player.is_none();
+            if due {
+                state.retry_at = None;
+            }
+            due
+        };
+        if reconnect {
+            self.connect_camera();
         }
         if self.is_playing() {
             glib::ControlFlow::Continue

@@ -10,6 +10,7 @@ use gstreamer as gst;
 use tokio::sync::watch;
 
 use crate::ptz::PtzControl;
+use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
 
 // Keep the RTSP jitter buffer bounded without forcing sinks to run unsynchronized.
@@ -38,12 +39,16 @@ struct State {
     player: Option<gst::Element>,
     last_drop: Option<Instant>,
     dropped_packets: u64,
+    /// When to reconnect a stream that ended or failed.
+    retry_at: Option<Instant>,
+    backoff: Backoff,
 }
 
 struct Ui {
     source: RefCell<Source>,
     title: adw::WindowTitle,
     status: gtk::Label,
+    retry: gtk::Button,
     drop_indicator: gtk::Label,
     picture: gtk::Picture,
     window: glib::WeakRef<adw::Window>,
@@ -443,7 +448,57 @@ impl Ui {
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
     }
 
+    /// Closes a stream that ended or failed, and reconnects it later.
+    fn retry_later(&self, message: &str) {
+        self.cancel_snapshot();
+        let now = Instant::now();
+        let mut state = self.state.borrow_mut();
+        if state.closed {
+            return;
+        }
+        if let Some(cancel) = state.cancel.take() {
+            let _ = cancel.send(true);
+        }
+        state.responses = None;
+        state.stream_uri = None;
+        stop_player(&mut state);
+        let delay = state.backoff.next_delay(now);
+        state.retry_at = Some(now + delay);
+        drop(state);
+        self.drop_indicator.set_visible(false);
+        self.picture.set_paintable(gtk::gdk::Paintable::NONE);
+        self.update_record_button();
+        self.status
+            .set_text(&reconnect::waiting_message(message, delay));
+        self.status.set_visible(true);
+        self.retry.set_visible(true);
+    }
+
+    /// Reconnects at once, as when the user presses Retry.
+    fn retry_now(&self) {
+        self.cancel_snapshot();
+        let mut state = self.state.borrow_mut();
+        if state.closed {
+            return;
+        }
+        if let Some(cancel) = state.cancel.take() {
+            let _ = cancel.send(true);
+        }
+        state.responses = None;
+        state.stream_uri = None;
+        stop_player(&mut state);
+        state.retry_at = None;
+        state.backoff.reset();
+        drop(state);
+        self.drop_indicator.set_visible(false);
+        self.picture.set_paintable(gtk::gdk::Paintable::NONE);
+        self.update_record_button();
+        self.status.set_visible(true);
+        self.connect_camera();
+    }
+
     fn connect_camera(&self) {
+        self.retry.set_visible(false);
         let source = self.source.borrow();
         let address = source.address.clone();
         let username = source.username.clone();
@@ -518,6 +573,7 @@ impl Ui {
         if worker.is_err() {
             self.status
                 .set_text("Could not start the camera connection worker.");
+            self.retry.set_visible(true);
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -526,23 +582,21 @@ impl Ui {
         self.status.set_text("Connecting to camera…");
     }
 
-    fn start_player(&self, uri: &str) -> Result<(), &'static str> {
-        gst::init().map_err(|_| "Could not initialize GStreamer.")?;
+    fn start_player(&self, uri: &str) -> Result<(), StartError> {
+        gst::init().map_err(|_| StartError::setup("Could not initialize GStreamer."))?;
         let source = self.source.borrow();
         let username = source.username.clone();
         let password = source.password.clone();
         drop(source);
-        let mut uri =
-            url::Url::parse(uri).map_err(|_| "The camera returned an invalid stream URI.")?;
+        let invalid = || StartError::temporary("The camera returned an invalid stream URI.");
+        let mut uri = url::Url::parse(uri).map_err(|_| invalid())?;
         if !uri.username().is_empty() || uri.password().is_some() {
-            uri.set_password(None)
-                .map_err(|_| "The camera returned an invalid stream URI.")?;
-            uri.set_username("")
-                .map_err(|_| "The camera returned an invalid stream URI.")?;
+            uri.set_password(None).map_err(|_| invalid())?;
+            uri.set_username("").map_err(|_| invalid())?;
         }
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .build()
-            .map_err(|_| "The GStreamer GTK4 video sink is not installed.")?;
+            .map_err(|_| StartError::setup("The GStreamer GTK4 video sink is not installed."))?;
         let paintable = sink.property::<gtk::gdk::Paintable>("paintable");
         let player = gst::ElementFactory::make("playbin")
             .property("video-sink", &sink)
@@ -550,7 +604,7 @@ impl Ui {
             .property("volume", self.volume.value())
             .property("mute", self.mute.is_active())
             .build()
-            .map_err(|_| "The GStreamer playback plugin is not installed.")?;
+            .map_err(|_| StartError::setup("The GStreamer playback plugin is not installed."))?;
         player.connect("source-setup", false, move |values| {
             if let Ok(source) = values[1].get::<gst::Element>() {
                 if source
@@ -586,7 +640,9 @@ impl Ui {
                 let _ = player.set_state(gst::State::Null);
             });
             self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            return Err("Could not start the stream. Check the camera and GStreamer plugins.");
+            return Err(StartError::temporary(
+                "Could not start the stream. Check the camera and GStreamer plugins.",
+            ));
         }
         self.state.borrow_mut().player = Some(player);
         Ok(())
@@ -616,16 +672,21 @@ impl Ui {
                                 self.status.set_visible(false);
                                 self.update_snapshot_button();
                             }
-                            Err(message) => self.status.set_text(message),
+                            Err(error) if error.retry => self.retry_later(error.message),
+                            Err(error) => {
+                                self.state.borrow_mut().stream_uri = None;
+                                self.update_record_button();
+                                self.status.set_text(error.message);
+                                self.retry.set_visible(true);
+                            }
                         }
                     }
-                    Response::Failed(message) => self.status.set_text(&message),
+                    Response::Failed(message) => self.retry_later(&message),
                 }
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 self.state.borrow_mut().responses = None;
-                self.status
-                    .set_text("Camera connection ended unexpectedly.");
+                self.retry_later("Camera connection ended unexpectedly.");
             }
             _ => {}
         }
@@ -698,20 +759,22 @@ impl Ui {
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+        let now = Instant::now();
         let mut failed = false;
         let mut dropped = 0_u64;
-        if let Some(bus) = self
-            .state
-            .borrow()
-            .player
-            .as_ref()
-            .and_then(|player| player.bus())
-        {
+        let player = self.state.borrow().player.clone();
+        if let Some(bus) = player.as_ref().and_then(|player| player.bus()) {
             while let Some(message) = bus.pop() {
                 match message.view() {
                     gst::MessageView::Error(_) | gst::MessageView::Eos(_) => {
                         failed = true;
                         break;
+                    }
+                    gst::MessageView::StateChanged(change)
+                        if change.current() == gst::State::Playing
+                            && change.src() == player.as_ref().map(|p| p.upcast_ref()) =>
+                    {
+                        self.state.borrow_mut().backoff.playing(now);
                     }
                     gst::MessageView::Element(element) => {
                         if let Some(details) =
@@ -726,7 +789,6 @@ impl Ui {
                 }
             }
         }
-        let now = Instant::now();
         let mut state = self.state.borrow_mut();
         if state
             .last_drop
@@ -745,13 +807,20 @@ impl Ui {
             .set_visible(state.last_drop.is_some() && !failed);
         drop(state);
         if failed {
-            self.cancel_snapshot();
-            stop_player(&mut self.state.borrow_mut());
-            self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            self.status.set_text(
-                "The stream ended or could not be played. Check the camera and GStreamer plugins.",
-            );
-            self.status.set_visible(true);
+            self.retry_later("The stream ended or could not be played.");
+        }
+        let reconnect = {
+            let mut state = self.state.borrow_mut();
+            let due = state.retry_at.is_some_and(|at| now >= at)
+                && state.cancel.is_none()
+                && state.player.is_none();
+            if due {
+                state.retry_at = None;
+            }
+            due
+        };
+        if reconnect {
+            self.connect_camera();
         }
         glib::ControlFlow::Continue
     }
@@ -844,9 +913,18 @@ pub fn open(
     status.set_halign(gtk::Align::Center);
     status.set_valign(gtk::Align::Center);
     status.add_css_class("dim-label");
+    let retry = gtk::Button::with_label("Retry");
+    retry.set_halign(gtk::Align::Center);
+    retry.add_css_class("pill");
+    retry.set_visible(false);
+    let status_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    status_box.set_halign(gtk::Align::Center);
+    status_box.set_valign(gtk::Align::Center);
+    status_box.append(&status);
+    status_box.append(&retry);
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&picture));
-    overlay.add_overlay(&status);
+    overlay.add_overlay(&status_box);
     let layout = adw::ToolbarView::new();
     layout.add_top_bar(&header);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -937,6 +1015,7 @@ pub fn open(
         source: RefCell::new(source),
         title,
         status,
+        retry: retry.clone(),
         drop_indicator,
         picture,
         window: window.downgrade(),
@@ -1004,6 +1083,12 @@ pub fn open(
         }
     });
     let weak = Rc::downgrade(&ui);
+    retry.connect_clicked(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.retry_now();
+        }
+    });
+    let weak = Rc::downgrade(&ui);
     snapshot_button.connect_clicked(move |_| {
         if let Some(ui) = weak.upgrade() {
             ui.capture();
@@ -1061,6 +1146,8 @@ pub fn change_profile(window: &adw::Window, source: Source) {
                 state.responses = None;
                 state.stream_uri = None;
                 stop_player(&mut state);
+                state.retry_at = None;
+                state.backoff.reset();
             }
             ui.drop_indicator.set_visible(false);
             ui.picture.set_paintable(gtk::gdk::Paintable::NONE);
