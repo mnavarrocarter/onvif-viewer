@@ -78,9 +78,10 @@ impl Recording {
 }
 
 fn worker(request: Request, commands: Receiver<Command>, events: Sender<Event>) {
-    if let Err(message) = run(request, commands, &events) {
-        let _ = events.send(Event::Failed(message));
-    }
+    let _ = events.send(match run(request, commands, &events) {
+        Ok(()) => Event::Finished,
+        Err(message) => Event::Failed(message),
+    });
 }
 
 fn run(
@@ -90,7 +91,20 @@ fn run(
 ) -> Result<(), String> {
     gst::init().map_err(|_| "Could not initialize GStreamer for recording.".to_owned())?;
     let (pipeline, gate) = build_pipeline(&request, TRACK_SETTLE)?;
-    drive(&pipeline, &gate, commands, events)
+    record(&pipeline, &gate, commands, events)
+}
+
+/// Runs a built pipeline until the recording ends, then shuts it down so the
+/// file is closed on every outcome. `Ok` means the container was finalized.
+fn record(
+    pipeline: &gst::Pipeline,
+    gate: &TrackGate,
+    commands: Receiver<Command>,
+    events: &Sender<Event>,
+) -> Result<(), String> {
+    let result = drive(pipeline, gate, commands, events);
+    let _ = pipeline.set_state(gst::State::Null);
+    result
 }
 
 fn drive(
@@ -102,9 +116,9 @@ fn drive(
     let bus = pipeline
         .bus()
         .ok_or_else(|| "Could not monitor the recording pipeline.".to_owned())?;
-    pipeline.set_state(gst::State::Playing).map_err(|_| {
-        "Could not start recording. Check the camera and GStreamer plugins.".to_owned()
-    })?;
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        return Err(start_error(&bus));
+    }
 
     let mut announced = false;
     let mut stopping_since = None;
@@ -124,27 +138,20 @@ fn drive(
         // pipeline's state lock that completing the preroll needs.
         if stopping_since.is_some() && announced && !eos_sent {
             if !pipeline.send_event(gst::event::Eos::new()) {
-                let _ = pipeline.set_state(gst::State::Null);
                 return Err("Could not finalize the recording.".into());
             }
             eos_sent = true;
         }
         if stopping_since.is_some_and(|started| started.elapsed() > STOP_TIMEOUT) {
-            let _ = pipeline.set_state(gst::State::Null);
             return Err("Timed out while finalizing the recording.".into());
         }
         gate.open_if_settled(Instant::now());
         if let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
             match message.view() {
                 gst::MessageView::Error(error) => {
-                    let _ = pipeline.set_state(gst::State::Null);
                     return Err(format!("Recording failed: {}", error.error()));
                 }
-                gst::MessageView::Eos(..) => {
-                    let _ = pipeline.set_state(gst::State::Null);
-                    let _ = events.send(Event::Finished);
-                    return Ok(());
-                }
+                gst::MessageView::Eos(..) => return Ok(()),
                 gst::MessageView::StateChanged(state)
                     if state
                         .src()
@@ -158,6 +165,18 @@ fn drive(
                 _ => {}
             }
         }
+    }
+}
+
+/// Describes why the pipeline could not start, quoting the element's own
+/// error, such as the file sink being unable to open the destination.
+fn start_error(bus: &gst::Bus) -> String {
+    if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
+        && let gst::MessageView::Error(error) = message.view()
+    {
+        format!("Could not start recording: {}", error.error())
+    } else {
+        "Could not start recording. Check the GStreamer plugins.".into()
     }
 }
 
@@ -415,9 +434,10 @@ mod tests {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            if let Err(message) = drive(&pipeline, &gate, commands_rx, &events_tx) {
-                let _ = events_tx.send(Event::Failed(message));
-            }
+            let _ = events_tx.send(match record(&pipeline, &gate, commands_rx, &events_tx) {
+                Ok(()) => Event::Finished,
+                Err(message) => Event::Failed(message),
+            });
         });
         (commands_tx, events_rx, worker)
     }
@@ -525,6 +545,25 @@ mod tests {
             "stopping a recording that was still waiting for tracks did not finalize"
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn start_failure_stops_the_pipeline_and_quotes_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, TRACK_SETTLE);
+        add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
+        let (_commands, events, worker) = spawn_worker(pipeline.clone(), gate);
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        let Event::Failed(message) = event else {
+            panic!("expected a failure, got {event:?}");
+        };
+        assert!(
+            message.starts_with("Could not start recording: ") && message.contains("for writing"),
+            "the failure did not quote the file sink's error: {message}"
+        );
+        assert_eq!(pipeline.current_state(), gst::State::Null);
     }
 
     #[test]
