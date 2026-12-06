@@ -57,6 +57,7 @@ struct App {
     versions: std::sync::Mutex<HashMap<u64, (Source, uuid::Uuid)>>,
     sessions: Mutex<HashMap<String, Session>>,
     ptz: Arc<PtzLeases>,
+    ptz_support: PtzSupportCache,
 }
 
 /// Bounds on what clients can hold open, so idle or slow connections cannot exhaust
@@ -120,6 +121,7 @@ fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server
         versions: std::sync::Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()),
         ptz: Arc::new(PtzLeases::default()),
+        ptz_support: PtzSupportCache::default(),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -305,23 +307,118 @@ fn failure(message: impl Into<String>) -> Response {
     )
         .into_response()
 }
+/// Pan/tilt support by profile token.
+type PtzProfiles = HashMap<String, bool>;
+/// A lookup that failed, for example because the camera was offline, is retried after
+/// this long. A complete one is kept until the camera's configuration changes.
+const PTZ_SUPPORT_RETRY: Duration = Duration::from_secs(30);
+struct PtzSupport {
+    source: Source,
+    profiles: PtzProfiles,
+    expires: Option<Instant>,
+}
+/// Remembers which profiles support pan/tilt, so listing cameras does not connect to
+/// every camera on every call.
+#[derive(Default)]
+struct PtzSupportCache(std::sync::Mutex<HashMap<u64, PtzSupport>>);
+impl PtzSupportCache {
+    fn get(&self, source: &Source, now: Instant) -> Option<PtzProfiles> {
+        let cache = self.0.lock().unwrap();
+        let entry = cache.get(&source.id)?;
+        (same_web_source(&entry.source, source) && entry.expires.is_none_or(|at| now < at))
+            .then(|| entry.profiles.clone())
+    }
+    fn store(&self, source: Source, profiles: PtzProfiles, complete: bool, now: Instant) {
+        let expires = (!complete).then(|| now + PTZ_SUPPORT_RETRY);
+        self.0.lock().unwrap().insert(
+            source.id,
+            PtzSupport {
+                source,
+                profiles,
+                expires,
+            },
+        );
+    }
+    /// Forgets cameras that are no longer configured.
+    fn retain(&self, sources: &[Source]) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|id, _| sources.iter().any(|source| source.id == *id));
+    }
+}
+/// Asks a camera which of its profiles support pan/tilt. The flag reports whether every
+/// profile could be checked.
+async fn probe_ptz(source: Source) -> (PtzProfiles, bool) {
+    let Ok(camera) = onvif::connect(&source.address, &source.username, &source.password).await
+    else {
+        return (PtzProfiles::new(), false);
+    };
+    let mut profiles = PtzProfiles::new();
+    let mut complete = true;
+    for profile in &source.profiles {
+        match camera.ptz_supported(&profile.token).await {
+            Ok(supported) => {
+                profiles.insert(profile.token.clone(), supported);
+            }
+            Err(_) => complete = false,
+        }
+    }
+    (profiles, complete)
+}
+/// Pan/tilt support for each of `sources`, in order. Cameras missing from the cache
+/// are probed concurrently, so one slow camera does not delay the others.
+async fn ptz_support<P, F>(
+    cache: &PtzSupportCache,
+    sources: &[Source],
+    probe: P,
+) -> Vec<PtzProfiles>
+where
+    P: Fn(Source) -> F,
+    F: Future<Output = (PtzProfiles, bool)> + Send + 'static,
+{
+    let now = Instant::now();
+    let mut results: Vec<_> = sources.iter().map(|s| cache.get(s, now)).collect();
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, source) in sources.iter().enumerate() {
+        if results[index].is_none() {
+            let probe = probe(source.clone());
+            probes.spawn(async move { (index, probe.await) });
+        }
+    }
+    while let Some(probed) = probes.join_next().await {
+        let Ok((index, (profiles, complete))) = probed else {
+            continue;
+        };
+        cache.store(
+            sources[index].clone(),
+            profiles.clone(),
+            complete,
+            Instant::now(),
+        );
+        results[index] = Some(profiles);
+    }
+    results.into_iter().map(Option::unwrap_or_default).collect()
+}
 async fn cameras(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     let sources = app.sources.read().unwrap().clone();
-    let mut result = Vec::new();
-    for source in sources {
-        let camera = onvif::connect(&source.address, &source.username, &source.password)
-            .await
-            .ok();
-        let mut profiles = Vec::new();
-        for p in &source.profiles {
-            let supported = match &camera {
-                Some(camera) => camera.ptz_supported(&p.token).await.unwrap_or(false),
-                None => false,
-            };
-            profiles.push(json!({"token":p.token,"name":Source::profile_label(p),"ptz":supported}));
-        }
-        result.push(json!({"id":source.id,"name":source.name,"profiles":profiles}));
-    }
+    app.ptz_support.retain(&sources);
+    let support = ptz_support(&app.ptz_support, &sources, probe_ptz).await;
+    let result: Vec<_> = sources
+        .iter()
+        .zip(support)
+        .map(|(source, support)| {
+            let profiles: Vec<_> = source
+                .profiles
+                .iter()
+                .map(|p| {
+                    let ptz = support.get(&p.token).copied().unwrap_or(false);
+                    json!({"token":p.token,"name":Source::profile_label(p),"ptz":ptz})
+                })
+                .collect();
+            json!({"id":source.id,"name":source.name,"profiles":profiles})
+        })
+        .collect();
     Json(json!(result))
 }
 #[derive(Deserialize)]
@@ -685,6 +782,61 @@ mod tests {
         format!(
             "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
         )
+    }
+
+    #[test]
+    fn ptz_support_is_cached_until_the_camera_changes() {
+        let cache = PtzSupportCache::default();
+        let now = Instant::now();
+        let source = test_source(1, "http://camera".into());
+        let profiles = PtzProfiles::from([("profile".to_owned(), true)]);
+        assert!(cache.get(&source, now).is_none());
+        cache.store(source.clone(), profiles.clone(), true, now);
+        assert_eq!(
+            cache.get(&source, now + Duration::from_secs(3600)),
+            Some(profiles.clone())
+        );
+        let mut changed = source.clone();
+        changed.password = "new password".into();
+        assert!(cache.get(&changed, now).is_none());
+        // An incomplete lookup is retried later.
+        cache.store(source.clone(), PtzProfiles::new(), false, now);
+        assert!(cache.get(&source, now + Duration::from_secs(1)).is_some());
+        assert!(cache.get(&source, now + PTZ_SUPPORT_RETRY).is_none());
+        cache.store(source.clone(), profiles, true, now);
+        cache.retain(&[]);
+        assert!(cache.get(&source, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn ptz_support_probes_cameras_concurrently_and_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sources: Vec<_> = (1..=3)
+            .map(|id| test_source(id, format!("http://camera-{id}")))
+            .collect();
+        let cache = PtzSupportCache::default();
+        let probes = Arc::new(AtomicUsize::new(0));
+        // Every probe waits for all the others, so this only finishes if they overlap.
+        let barrier = Arc::new(tokio::sync::Barrier::new(sources.len()));
+        let probe = |source: Source| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                let supported = source.id != 2;
+                (PtzProfiles::from([("profile".to_owned(), supported)]), true)
+            }
+        };
+        let support =
+            tokio::time::timeout(Duration::from_secs(5), ptz_support(&cache, &sources, probe))
+                .await
+                .expect("the cameras were probed one after another");
+        let supported: Vec<_> = support.iter().map(|p| p["profile"]).collect();
+        assert_eq!(supported, [true, false, true]);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        let again = ptz_support(&cache, &sources, probe).await;
+        assert_eq!(again, support);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
     }
 
     #[test]
