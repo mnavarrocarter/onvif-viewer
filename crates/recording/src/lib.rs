@@ -17,7 +17,9 @@ use std::{
 use gst::prelude::*;
 use gstreamer as gst;
 
-const RTSP_LATENCY_MS: u32 = 500;
+/// A recording is not watched live, so it can buffer generously: network
+/// jitter then delays packets instead of losing them.
+const RTSP_LATENCY_MS: u32 = 2000;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a stop waits for the camera side to pass end-of-stream on before
 /// the muxer's tracks are ended directly.
@@ -279,7 +281,7 @@ fn build_pipeline(
     // Pre-requesting muxer pads for absent streams prevents muxing and preroll.
     let description = format!(
         "matroskamux name=mux ! filesink name=sink \
-         rtspsrc name=source latency={RTSP_LATENCY_MS} drop-on-latency=true protocols=tcp"
+         rtspsrc name=source latency={RTSP_LATENCY_MS} drop-on-latency=false protocols=tcp"
     );
     let pipeline = gst::parse::launch(&description)
         .map_err(|_| {
@@ -772,6 +774,24 @@ mod tests {
         );
         worker.join().unwrap();
         assert!(!path.exists(), "the empty recording was left behind");
+    }
+
+    #[test]
+    fn camera_source_keeps_late_packets() {
+        gst::init().unwrap();
+        let (pipeline, _) = build_pipeline(
+            &Request {
+                uri: "rtsp://127.0.0.1/test".into(),
+                username: String::new(),
+                password: String::new(),
+                destination: PathBuf::from("clip.mkv"),
+            },
+            TRACK_SETTLE,
+        )
+        .unwrap();
+        let source = pipeline.by_name("source").unwrap();
+        assert_eq!(source.property::<u32>("latency"), RTSP_LATENCY_MS);
+        assert!(!source.property::<bool>("drop-on-latency"));
     }
 
     #[test]
