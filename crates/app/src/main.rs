@@ -1,6 +1,7 @@
 mod feed;
 mod finalize;
 mod grid_playback;
+mod library_store;
 mod ptz;
 mod ptz_lease;
 mod reconnect;
@@ -24,7 +25,10 @@ use adw::glib;
 use adw::gtk;
 use adw::prelude::*;
 use adw::{Application, ApplicationWindow};
-use storage::{PersistentStore, Source, SourceStore};
+use library_store::{
+    LibraryStore, StoreRequest, StoreResult, await_store, failed_operation, start_store_worker,
+};
+use storage::{PersistentStore, Source};
 use tokio::sync::watch;
 
 const APP_ID: &str = "io.github.onvif_viewer.OnvifViewer";
@@ -72,90 +76,6 @@ fn source_ratio(source: &Source) -> f32 {
         .map_or(16.0 / 9.0, |(width, height)| {
             (width as f32 / height as f32).clamp(0.0001, 10000.0)
         })
-}
-
-type StoreResult<T> = Result<T, String>;
-
-enum StoreRequest {
-    Load(mpsc::Sender<StoreResult<Vec<Source>>>),
-    Insert(Source, mpsc::Sender<StoreResult<()>>),
-    Update(Source, mpsc::Sender<StoreResult<()>>),
-    Remove(u64, mpsc::Sender<StoreResult<()>>),
-}
-
-fn start_store_worker() -> Option<mpsc::Sender<StoreRequest>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("camera-library".into())
-        .spawn(move || {
-            let mut store: Option<PersistentStore> = None;
-            while let Ok(request) = rx.recv() {
-                match request {
-                    StoreRequest::Load(reply) => {
-                        let result = (|| {
-                            if store.is_none() {
-                                store = Some(PersistentStore::open().map_err(|e| e.to_string())?);
-                            }
-                            store.as_ref().unwrap().list().map_err(|e| e.to_string())
-                        })();
-                        let _ = reply.send(result);
-                    }
-                    StoreRequest::Insert(source, reply) => {
-                        let result = store
-                            .as_mut()
-                            .ok_or_else(|| {
-                                "Camera library is not available. Retry loading it.".to_owned()
-                            })
-                            .and_then(|store| store.insert(source).map_err(|e| e.to_string()));
-                        let _ = reply.send(result);
-                    }
-                    StoreRequest::Update(source, reply) => {
-                        let result = store
-                            .as_mut()
-                            .ok_or_else(|| {
-                                "Camera library is not available. Retry loading it.".to_owned()
-                            })
-                            .and_then(|store| store.update(source).map_err(|e| e.to_string()));
-                        let _ = reply.send(result);
-                    }
-                    StoreRequest::Remove(id, reply) => {
-                        let result = store
-                            .as_mut()
-                            .ok_or_else(|| {
-                                "Camera library is not available. Retry loading it.".to_owned()
-                            })
-                            .and_then(|store| store.remove(id).map_err(|e| e.to_string()));
-                        let _ = reply.send(result);
-                    }
-                }
-            }
-        })
-        .ok()?;
-    Some(tx)
-}
-
-fn await_store<T: 'static>(
-    rx: mpsc::Receiver<StoreResult<T>>,
-    callback: impl FnOnce(StoreResult<T>) + 'static,
-) {
-    let mut callback = Some(callback);
-    glib::timeout_add_local(Duration::from_millis(50), move || {
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            Err(mpsc::TryRecvError::Disconnected) => Err(
-                "Camera library worker stopped. Restart the application and try again.".to_owned(),
-            ),
-        };
-        callback.take().unwrap()(result);
-        glib::ControlFlow::Break
-    });
-}
-
-fn failed_operation(message: &str) -> mpsc::Receiver<StoreResult<()>> {
-    let (tx, rx) = mpsc::channel();
-    let _ = tx.send(Err(message.to_owned()));
-    rx
 }
 
 fn same_source(a: &Source, b: &Source) -> bool {
@@ -234,15 +154,12 @@ struct Library {
     toasts: adw::ToastOverlay,
     header_add: glib::WeakRef<gtk::Button>,
     web: web_controller::Controller,
-    store: Option<mpsc::Sender<StoreRequest>>,
+    store: Rc<LibraryStore>,
     sources: RefCell<Vec<Source>>,
-    busy: Cell<bool>,
-    ready: Cell<bool>,
     feeds: RefCell<HashMap<u64, Vec<glib::WeakRef<adw::Window>>>>,
     tiles: RefCell<HashMap<u64, Rc<Tile>>>,
     shutting_down: Cell<bool>,
     next_id: Cell<Option<u64>>,
-    loading: Cell<bool>,
     load_status: gtk::Label,
     load_retry: gtk::Button,
     empty_add: gtk::Button,
@@ -554,7 +471,7 @@ impl Library {
             let Some(parent) = library.window.upgrade() else {
                 return;
             };
-            if library.busy.get() || !library.ready.get() {
+            if !library.store.can_change() {
                 library
                     .toasts
                     .add_toast(adw::Toast::new("Wait for the camera change to finish."));
@@ -762,7 +679,6 @@ impl Library {
             });
         }
         *self.sources.borrow_mut() = sources;
-        self.ready.set(true);
         self.empty_add.set_sensitive(true);
         if let Some(button) = self.header_add.upgrade() {
             button.set_sensitive(true);
@@ -771,15 +687,14 @@ impl Library {
     }
 
     /// Shows the loading page while the library loads. Used only while the grid
-    /// is not usable; a failed change resyncs with `resync` instead.
+    /// is not usable; a failed change reloads through the store instead.
     fn load(self: &Rc<Self>, done: impl FnOnce(StoreResult<()>) + 'static) {
-        if self.loading.replace(true) {
+        if self.store.is_loading() {
             done(Err(
                 "Camera library is already loading. Try again.".to_owned()
             ));
             return;
         }
-        self.ready.set(false);
         // Nothing may keep streaming or recording behind the loading page.
         let tiles: Vec<_> = self
             .tiles
@@ -798,83 +713,34 @@ impl Library {
         }
         self.load_retry.set_sensitive(false);
         self.load_status.set_text("Loading camera library…");
-        let (tx, rx) = mpsc::channel();
-        if let Some(store) = &self.store {
-            let _ = store.send(StoreRequest::Load(tx));
-        }
         let library = Rc::clone(self);
-        await_store(rx, move |result| {
-            library.loading.set(false);
-            match result {
-                Ok(sources) => {
-                    library.apply_loaded(sources);
-                    done(Ok(()));
-                }
-                Err(error) => {
-                    library.load_status.set_text(&error);
-                    library.load_retry.set_sensitive(true);
-                    done(Err(error));
-                }
+        self.store.load(move |result| match result {
+            Ok(sources) => {
+                library.apply_loaded(sources);
+                done(Ok(()));
+            }
+            Err(error) => {
+                library.load_status.set_text(&error);
+                library.load_retry.set_sensitive(true);
+                done(Err(error));
             }
         });
     }
 
+    /// Saves a change through the store. If it fails, the library reloads
+    /// without leaving the grid, in case the store committed part of it.
     fn mutate(
         self: &Rc<Self>,
         make_request: impl FnOnce(mpsc::Sender<StoreResult<()>>) -> StoreRequest,
         success: impl FnOnce(&Rc<Self>) + 'static,
     ) -> mpsc::Receiver<StoreResult<()>> {
-        if !self.ready.get() {
-            return failed_operation(
-                "Camera library is unavailable. Retry loading it; if a dialog is open, close it first.",
-            );
-        }
-        if self.busy.replace(true) {
-            return failed_operation("Wait for the camera change to finish, then try again.");
-        }
-        let (tx, rx) = mpsc::channel();
-        if let Some(store) = &self.store {
-            let _ = store.send(make_request(tx));
-        }
-        let (done, result) = mpsc::channel();
-        let library = Rc::clone(self);
-        await_store(rx, move |outcome| match outcome {
-            Ok(()) => {
-                success(&library);
-                library.busy.set(false);
-                let _ = done.send(Ok(()));
-            }
-            Err(error) => {
-                let after_resync = Rc::clone(&library);
-                library.resync(move || {
-                    after_resync.busy.set(false);
-                    let _ = done.send(Err(error));
-                });
-            }
-        });
-        result
-    }
-
-    /// Reloads the library after a failed change without leaving the grid, in
-    /// case the store committed part of it. If the reload fails too, the grid
-    /// keeps its current cameras.
-    fn resync(self: &Rc<Self>, done: impl FnOnce() + 'static) {
-        if self.loading.replace(true) {
-            done();
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        if let Some(store) = &self.store {
-            let _ = store.send(StoreRequest::Load(tx));
-        }
-        let library = Rc::clone(self);
-        await_store(rx, move |result| {
-            library.loading.set(false);
-            if let Ok(sources) = result {
-                library.apply_loaded(sources);
-            }
-            done();
-        });
+        let saved = Rc::clone(self);
+        let reloaded = Rc::clone(self);
+        self.store.change(
+            make_request,
+            move || success(&saved),
+            move |sources| reloaded.apply_loaded(sources),
+        )
     }
 
     fn insert_source(self: &Rc<Self>, source: Source) -> mpsc::Receiver<StoreResult<()>> {
@@ -1313,15 +1179,12 @@ fn build_ui(app: &Application) {
         toasts,
         header_add: add.downgrade(),
         web,
-        store: start_store_worker(),
+        store: LibraryStore::new(start_store_worker(PersistentStore::open)),
         sources: RefCell::new(Vec::new()),
-        busy: Cell::new(false),
-        ready: Cell::new(false),
         feeds: RefCell::new(HashMap::new()),
         tiles: RefCell::new(HashMap::new()),
         shutting_down: Cell::new(false),
         next_id: Cell::new(Some(1)),
-        loading: Cell::new(false),
         load_status,
         load_retry: load_retry.clone(),
         empty_add: empty_add.clone(),
@@ -1494,6 +1357,26 @@ mod grid_layout_tests {
         let portrait = grid_layout(1100, 1000, 2, 9.0 / 16.0);
         assert_eq!(landscape.0, 1);
         assert_eq!(portrait.0, 2);
+    }
+
+    #[test]
+    fn an_empty_library_gets_one_full_width_column() {
+        assert_eq!(grid_layout(1000, 800, 0, 16.0 / 9.0), (1, 952));
+        // Even a window with no room left gives a usable layout.
+        assert_eq!(grid_layout(0, 0, 0, 16.0 / 9.0), (1, 1));
+    }
+
+    #[test]
+    fn a_single_camera_fills_the_width_or_the_height() {
+        let ratio = 16.0 / 9.0;
+        assert_eq!(grid_layout(1000, 800, 1, ratio), (1, 952));
+        // A wide, short window narrows the tile to keep its whole picture
+        // in view.
+        assert_eq!(grid_layout(1600, 400, 1, ratio), (1, 617));
+        // Too narrow for a usable tile: one column, scrolled if need be.
+        assert_eq!(grid_layout(300, 800, 1, ratio), (1, 252));
+        // Any ratio is clamped rather than dividing by zero.
+        assert_eq!(grid_layout(1000, 800, 1, 0.0).0, 1);
     }
 
     #[test]

@@ -1192,6 +1192,10 @@ impl Drop for Peer {
 }
 
 #[cfg(test)]
+#[path = "../../../test-support/rtsp_camera.rs"]
+mod rtsp_camera;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1204,6 +1208,11 @@ mod tests {
 
     /// A shared stream fed by `camera`, monitored like a real ingest.
     fn test_stream_from(camera: &str) -> (Stream, gst::Element) {
+        test_stream_with(camera, 4)
+    }
+
+    /// A shared stream fed by `camera` that allows `max_peers` viewers.
+    fn test_stream_with(camera: &str, max_peers: usize) -> (Stream, gst::Element) {
         gst::init().unwrap();
         let pipeline = gst::parse::launch(&format!("{camera} ! tee name=raw_video allow-not-linked=true tee name=video allow-not-linked=true tee name=audio allow-not-linked=true"))
             .unwrap().downcast::<gst::Pipeline>().unwrap();
@@ -1244,7 +1253,7 @@ mod tests {
                 peers: Mutex::new(0),
                 failure,
                 viewers,
-                max_peers: 4,
+                max_peers,
             }),
         };
         (stream, valve)
@@ -1389,7 +1398,13 @@ mod tests {
         }
 
         fn connect(&self, stream: &Stream) -> Peer {
-            let (peer, answer) = stream.add_peer(&self.offer()).unwrap();
+            self.connect_with(stream, &self.offer())
+        }
+
+        /// Connects with an offer this receiver already made; it can only
+        /// make one.
+        fn connect_with(&self, stream: &Stream, offer: &str) -> Peer {
+            let (peer, answer) = stream.add_peer(offer).unwrap();
             let answer = webrtc::WebRTCSessionDescription::new(
                 webrtc::WebRTCSDPType::Answer,
                 sdp::SDPMessage::parse_buffer(answer.as_bytes()).unwrap(),
@@ -2092,5 +2107,151 @@ mod tests {
         assert!(!browser_opus_rtp(&nonstandard));
         let missing = gst::Structure::builder("application/x-rtp").build();
         assert!(!browser_opus_rtp(&missing));
+    }
+
+    #[test]
+    fn media_limits_must_be_positive() {
+        for (streams, peers) in [(0, 1), (1, 0)] {
+            let Err(error) = MediaManager::new(streams, peers) else {
+                panic!("accepted {streams} streams of {peers} viewers");
+            };
+            assert_eq!(error.to_string(), "Media limits must be greater than zero.");
+        }
+    }
+
+    /// A request for a camera that refuses connections. Its ingest starts,
+    /// and fails later on its own bus.
+    fn unreachable_camera(path: &str) -> Request {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        Request {
+            uri: format!("rtsp://{address}/{path}"),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_registry_shares_streams_and_limits_them() {
+        let manager = MediaManager::new(1, 1).unwrap();
+        let first = manager.open("camera-1", unreachable_camera("one")).unwrap();
+        // The same key shares the running ingest, whatever the request.
+        let again = manager
+            .open("camera-1", unreachable_camera("other"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.inner, &again.inner));
+        let Err(error) = manager.open("camera-2", unreachable_camera("two")) else {
+            panic!("opened more streams than the limit");
+        };
+        assert_eq!(
+            error.to_string(),
+            "The active camera stream limit has been reached."
+        );
+        // A clone still holds the stream.
+        drop(first);
+        assert!(manager.open("camera-2", unreachable_camera("two")).is_err());
+        // Once nothing holds it, its place is free, and the key starts anew.
+        let old = Arc::downgrade(&again.inner);
+        drop(again);
+        assert!(old.upgrade().is_none());
+        let second = manager.open("camera-2", unreachable_camera("two")).unwrap();
+        drop(second);
+        let reopened = manager.open("camera-1", unreachable_camera("one")).unwrap();
+        assert_eq!(Arc::strong_count(&reopened.inner), 1);
+    }
+
+    #[test]
+    fn viewers_are_limited_and_failed_offers_free_their_place() {
+        let (stream, _) = test_stream_with(TEST_CAMERA, 1);
+        let first = Receiver::new("42e01f");
+        let offer = first.offer();
+        // An offer refused after its viewer was set up gives its place back.
+        let Err(error) = stream.add_peer(&offer.replace("H264", "VP8")) else {
+            panic!("accepted an offer without H.264");
+        };
+        assert_eq!(
+            error.to_string(),
+            "The browser did not offer H.264 with packetization mode 1."
+        );
+        let peer = first.connect_with(&stream, &offer);
+        first.expect_new_frame(
+            Duration::from_secs(15),
+            "the first viewer decoded no frames",
+        );
+
+        let second = Receiver::new("42e01f");
+        let offer = second.offer();
+        let Err(error) = stream.add_peer(&offer) else {
+            panic!("accepted more viewers than the limit");
+        };
+        assert_eq!(
+            error.to_string(),
+            "The camera viewer limit has been reached."
+        );
+        assert_eq!(*stream.inner.peers.lock().unwrap(), 1);
+
+        // A viewer that leaves makes room for another.
+        drop(peer);
+        assert_eq!(*stream.inner.peers.lock().unwrap(), 0);
+        let _peer = second.connect_with(&stream, &offer);
+        second.expect_new_frame(
+            Duration::from_secs(15),
+            "the second viewer decoded no frames",
+        );
+    }
+
+    /// Opens the ingest of an RTSP camera through rtspsrc.
+    fn open_rtsp_camera(manager: &MediaManager, audio_sends: bool) -> Stream {
+        manager
+            .open(
+                "camera",
+                Request {
+                    uri: rtsp_camera::serve(audio_sends),
+                    username: String::new(),
+                    password: String::new(),
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn rtsp_camera_sending_every_track_reports_them_all_added() {
+        let manager = MediaManager::new(1, 1).unwrap();
+        let stream = open_rtsp_camera(&manager, true);
+        let deadline = Instant::now() + TIMEOUT;
+        let (lock, _) = &*stream.inner.tracks;
+        // Only rtspsrc's no-more-pads marks the tracks ready.
+        while !lock.lock().unwrap().ready {
+            stream.check().unwrap();
+            assert!(Instant::now() < deadline, "rtspsrc never added every track");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let tracks = lock.lock().unwrap();
+        assert!(tracks.video && tracks.audio && !tracks.unsupported_audio);
+        assert!(tracks.failed.is_none());
+    }
+
+    #[test]
+    fn rtsp_camera_with_a_silent_track_plays_after_the_settle_period() {
+        let manager = MediaManager::new(1, 1).unwrap();
+        let stream = open_rtsp_camera(&manager, false);
+        let receiver = Receiver::new("42e01f");
+        let _peer = receiver.connect(&stream);
+        {
+            let tracks = stream.inner.tracks.0.lock().unwrap();
+            assert!(tracks.video && !tracks.audio);
+            assert!(!tracks.ready, "rtspsrc added a track that never sent");
+            assert!(
+                tracks
+                    .first_track
+                    .is_some_and(|first| first.elapsed() >= TRACK_SETTLE),
+                "the viewer did not give the silent track time to arrive"
+            );
+        }
+        receiver.expect_new_frame(
+            Duration::from_secs(15),
+            "viewer of an RTSP camera with a silent track decoded no frames",
+        );
     }
 }
