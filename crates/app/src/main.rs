@@ -255,6 +255,41 @@ impl Library {
         }
     }
 
+    /// Tells every tile whether it can be seen: it is out of view while the
+    /// window is minimized or suspended, or while the tile is scrolled away.
+    /// A tile that cannot be measured counts as seen.
+    fn update_visibility(&self) {
+        let window_hidden = self.window.upgrade().is_some_and(|window| {
+            let minimized = window
+                .surface()
+                .and_downcast::<gtk::gdk::Toplevel>()
+                .is_some_and(|toplevel| {
+                    toplevel
+                        .state()
+                        .contains(gtk::gdk::ToplevelState::MINIMIZED)
+                });
+            // GTK 4.12 and later report windows the compositor hides, such
+            // as minimized ones on Wayland, as suspended.
+            let suspended =
+                window.find_property("suspended").is_some() && window.property::<bool>("suspended");
+            minimized || suspended
+        });
+        let (width, height) = (self.scroll.width() as f32, self.scroll.height() as f32);
+        for tile in self.tiles.borrow().values() {
+            let in_view = !tile.widget.is_mapped()
+                || tile
+                    .widget
+                    .compute_bounds(&self.scroll)
+                    .is_none_or(|bounds| {
+                        bounds.x() < width
+                            && bounds.y() < height
+                            && bounds.x() + bounds.width() > 0.0
+                            && bounds.y() + bounds.height() > 0.0
+                    });
+            tile.playback.set_hidden(window_hidden || !in_view);
+        }
+    }
+
     fn grid_has_key_focus(&self, window: &ApplicationWindow) -> bool {
         let mut focus = gtk::prelude::RootExt::focus(window);
         while let Some(widget) = focus {
@@ -295,6 +330,8 @@ impl Library {
                     .grid_wrapper
                     .set_size_request(layout.1 + 2 * GRID_MARGIN, -1);
             }
+            drop(sources);
+            library.update_visibility();
         });
     }
 
@@ -1365,7 +1402,25 @@ fn build_ui(app: &Application) {
                 library.queue_grid_layout();
             }
         });
+        let weak = Rc::downgrade(&library);
+        adjustment.connect_value_changed(move |_| {
+            if let Some(library) = weak.upgrade() {
+                library.update_visibility();
+            }
+        });
     }
+    let weak = Rc::downgrade(&library);
+    window.connect_realize(move |window| {
+        let Some(toplevel) = window.surface().and_downcast::<gtk::gdk::Toplevel>() else {
+            return;
+        };
+        let weak = weak.clone();
+        toplevel.connect_state_notify(move |_| {
+            if let Some(library) = weak.upgrade() {
+                library.update_visibility();
+            }
+        });
+    });
     let weak = Rc::downgrade(&library);
     window.connect_close_request(move |_| {
         if let Some(library) = weak.upgrade() {

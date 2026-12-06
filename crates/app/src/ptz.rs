@@ -8,6 +8,7 @@ use adw::{glib, gtk};
 use tokio::sync::watch;
 
 use crate::storage::Source;
+use crate::timer::SingleTimer;
 
 const PTZ_RENEW_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -161,10 +162,18 @@ async fn run_ptz(mut requests: watch::Receiver<PtzRequest>, events: mpsc::Sender
     }
 }
 
+/// The arrow-key pan/tilt control of one camera view. Its worker thread,
+/// which checks support, moves the camera and keeps a camera connection, is
+/// only started when the control is first turned on, so a grid of cameras
+/// nobody steers does not keep one per tile.
 pub(crate) struct PtzControl {
     button: gtk::ToggleButton,
-    request: Option<watch::Sender<PtzRequest>>,
+    request: RefCell<Option<watch::Sender<PtzRequest>>>,
     events: RefCell<Option<Receiver<PtzEvent>>>,
+    /// Collects the worker's events while it runs.
+    events_poll: SingleTimer,
+    /// What the worker controls once it starts.
+    target: RefCell<Option<PtzTarget>>,
     generation: Cell<u64>,
     keys: Cell<[bool; 4]>,
     stopped: Cell<bool>,
@@ -212,7 +221,49 @@ impl PtzControl {
             let _ = cr.stroke();
         });
         button.set_child(Some(&icon));
-        let (request_tx, request_rx) = watch::channel(PtzRequest::default());
+        let control = Rc::new(Self {
+            button: button.clone(),
+            request: RefCell::new(None),
+            events: RefCell::new(None),
+            events_poll: SingleTimer::default(),
+            target: RefCell::new(None),
+            generation: Cell::new(0),
+            keys: Cell::new([false; 4]),
+            stopped: Cell::new(false),
+            on_error: Box::new(on_error),
+        });
+        let weak = Rc::downgrade(&control);
+        button.connect_toggled(move |button| {
+            icon.queue_draw();
+            let Some(control) = weak.upgrade() else {
+                return;
+            };
+            if button.is_active() {
+                control.start_worker();
+            } else {
+                control.clear_keys();
+            }
+        });
+        control.configure(source, token);
+        control
+    }
+
+    /// Starts the worker for the configured target, unless it runs already.
+    fn start_worker(self: &Rc<Self>) {
+        if self.stopped.get() || self.request.borrow().is_some() {
+            return;
+        }
+        let request = PtzRequest {
+            target: self.target.borrow().clone(),
+            ..PtzRequest::default()
+        };
+        if request.target.is_none() {
+            return;
+        }
+        self.button.set_sensitive(false);
+        self.button
+            .set_tooltip_text(Some("Checking pan/tilt support…"));
+        let (request_tx, request_rx) = watch::channel(request);
         let (event_tx, event_rx) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("camera-ptz".into())
@@ -227,41 +278,28 @@ impl PtzControl {
                     }
                 }
             });
-        let started = worker.is_ok();
-        let control = Rc::new(Self {
-            button: button.clone(),
-            request: started.then_some(request_tx),
-            events: RefCell::new(started.then_some(event_rx)),
-            generation: Cell::new(0),
-            keys: Cell::new([false; 4]),
-            stopped: Cell::new(false),
-            on_error: Box::new(on_error),
-        });
-        let weak = Rc::downgrade(&control);
-        button.connect_toggled(move |button| {
-            icon.queue_draw();
-            if !button.is_active()
-                && let Some(control) = weak.upgrade()
-            {
-                control.clear_keys();
-            }
-        });
-        control.configure(source, token);
-        if !started {
-            (control.on_error)("Could not start the pan/tilt worker.".into());
+        if worker.is_err() {
+            self.deactivate();
+            self.button.set_sensitive(false);
+            self.button
+                .set_tooltip_text(Some("Could not start the pan/tilt worker"));
+            (self.on_error)("Could not start the pan/tilt worker.".into());
+            return;
         }
-        let weak = Rc::downgrade(&control);
-        glib::timeout_add_local(Duration::from_millis(100), move || {
+        *self.request.borrow_mut() = Some(request_tx);
+        *self.events.borrow_mut() = Some(event_rx);
+        let weak = Rc::downgrade(self);
+        self.events_poll.start(Duration::from_millis(100), move || {
             let Some(control) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if control.stopped.get() {
-                return glib::ControlFlow::Break;
-            }
             control.poll();
-            glib::ControlFlow::Continue
+            if control.stopped.get() || control.events.borrow().is_none() {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
         });
-        control
     }
 
     pub(crate) fn button(&self) -> gtk::ToggleButton {
@@ -270,28 +308,40 @@ impl PtzControl {
 
     pub(crate) fn configure(&self, source: Source, token: Option<String>) {
         self.deactivate();
-        self.button.set_sensitive(false);
-        self.button
-            .set_tooltip_text(Some("Checking pan/tilt support…"));
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
-        if !self.stopped.get()
-            && let Some(sender) = &self.request
-        {
+        let target = token.map(|token| PtzTarget {
+            source,
+            token,
+            generation,
+        });
+        let available = target.is_some();
+        *self.target.borrow_mut() = target.clone();
+        if self.stopped.get() {
+            return;
+        }
+        if let Some(sender) = &*self.request.borrow() {
+            self.button.set_sensitive(false);
+            self.button
+                .set_tooltip_text(Some("Checking pan/tilt support…"));
             sender.send_modify(|request| {
                 request.direction = (0.0, 0.0);
-                request.target = token.map(|token| PtzTarget {
-                    source,
-                    token,
-                    generation,
-                });
+                request.target = target;
             });
+        } else {
+            // Support is checked once the control is first turned on.
+            self.button.set_sensitive(available);
+            self.button.set_tooltip_text(Some(if available {
+                "Enable arrow-key pan and tilt"
+            } else {
+                "Pan and tilt are not available for this camera"
+            }));
         }
     }
 
     fn clear_keys(&self) {
         self.keys.set([false; 4]);
-        if let Some(sender) = &self.request {
+        if let Some(sender) = &*self.request.borrow() {
             sender.send_modify(|request| request.direction = (0.0, 0.0));
         }
     }
@@ -305,7 +355,7 @@ impl PtzControl {
         if !self.stopped.replace(true) {
             self.deactivate();
             self.button.set_sensitive(false);
-            if let Some(sender) = &self.request {
+            if let Some(sender) = &*self.request.borrow() {
                 sender.send_modify(|request| request.shutdown = true);
             }
         }
@@ -330,7 +380,7 @@ impl PtzControl {
                 (i32::from(keys[1]) - i32::from(keys[0])) as f32 * 0.5,
                 (i32::from(keys[2]) - i32::from(keys[3])) as f32 * 0.5,
             );
-            if let Some(sender) = &self.request {
+            if let Some(sender) = &*self.request.borrow() {
                 sender.send_modify(|request| request.direction = direction);
             }
         }
@@ -343,6 +393,9 @@ impl PtzControl {
             match event {
                 Some(Ok(PtzEvent::Supported(generation, supported))) => {
                     if generation == self.generation.get() {
+                        if !supported {
+                            self.deactivate();
+                        }
                         self.button.set_sensitive(supported);
                         self.button.set_tooltip_text(Some(if supported {
                             "Enable arrow-key pan and tilt"

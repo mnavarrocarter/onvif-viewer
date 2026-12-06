@@ -13,6 +13,9 @@ use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
 
 const RTSP_LATENCY_MS: u32 = 500;
+/// A playing tile that stays out of view this long, scrolled away or with
+/// its window minimized, stops streaming until it is seen again.
+const HIDDEN_GRACE: Duration = Duration::from_secs(10);
 
 pub(crate) fn lowest_resolution_profile(profiles: &[onvif::Profile]) -> Option<&onvif::Profile> {
     profiles
@@ -28,6 +31,43 @@ pub(crate) fn lowest_resolution_profile(profiles: &[onvif::Profile]) -> Option<&
         .or_else(|| profiles.first())
 }
 
+/// What a playing tile is doing, for [`next_step`].
+struct Activity {
+    /// The user wants the tile to play.
+    playing: bool,
+    /// It is connecting to the camera or playing its stream.
+    streaming: bool,
+    /// Its stream was closed because the tile was out of view.
+    paused: bool,
+    hidden_since: Option<Instant>,
+    retry_at: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    /// Close the stream of a tile that stayed out of view.
+    Pause,
+    /// Connect again after a pause or a failure.
+    Reconnect,
+}
+
+fn next_step(activity: &Activity, now: Instant) -> Step {
+    if !activity.playing {
+        return Step::Wait;
+    }
+    match activity.hidden_since {
+        Some(since) if !activity.paused && now.duration_since(since) >= HIDDEN_GRACE => Step::Pause,
+        Some(_) => Step::Wait,
+        None if !activity.streaming
+            && (activity.paused || activity.retry_at.is_some_and(|at| now >= at)) =>
+        {
+            Step::Reconnect
+        }
+        None => Step::Wait,
+    }
+}
+
 enum Response {
     Stream(String),
     Failed(String),
@@ -40,6 +80,10 @@ struct State {
     /// When to reconnect a stream that ended or failed.
     retry_at: Option<Instant>,
     backoff: Backoff,
+    /// Since when the tile has been out of view, while it is.
+    hidden_since: Option<Instant>,
+    /// The stream was closed because the tile was out of view.
+    paused: bool,
     muted: bool,
     volume: f64,
     cancel: Option<watch::Sender<bool>>,
@@ -114,6 +158,8 @@ impl GridPlayback {
                 playing: false,
                 retry_at: None,
                 backoff: Backoff::default(),
+                hidden_since: None,
+                paused: false,
                 muted: true,
                 volume: 1.0,
                 cancel: None,
@@ -536,6 +582,7 @@ impl GridPlayback {
             state.playing = true;
             state.retry_at = None;
             state.backoff.reset();
+            state.paused = false;
         }
         if !self.connect_camera() {
             return;
@@ -558,6 +605,7 @@ impl GridPlayback {
         let mut state = self.state.borrow_mut();
         state.playing = false;
         state.retry_at = None;
+        state.paused = false;
         drop(state);
         self.status.set_text("Stopped");
         self.status.set_visible(true);
@@ -565,6 +613,26 @@ impl GridPlayback {
 
     pub fn is_playing(&self) -> bool {
         self.state.borrow().playing
+    }
+
+    /// Tells the tile whether it is out of view. A playing tile that stays
+    /// hidden for [`HIDDEN_GRACE`] stops streaming, and reconnects once it is
+    /// visible again.
+    pub fn set_hidden(&self, hidden: bool) {
+        let mut state = self.state.borrow_mut();
+        if state.hidden_since.is_some() != hidden {
+            state.hidden_since = hidden.then(Instant::now);
+        }
+    }
+
+    fn pause(&self) {
+        self.clear_playback();
+        let mut state = self.state.borrow_mut();
+        state.paused = true;
+        state.retry_at = None;
+        drop(state);
+        self.status.set_text("Paused while out of view");
+        self.status.set_visible(true);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -714,6 +782,7 @@ impl GridPlayback {
         let mut state = self.state.borrow_mut();
         state.cancel = Some(cancel_tx);
         state.responses = Some(response_rx);
+        state.paused = false;
         drop(state);
         self.status.set_text("Connecting to camera…");
         self.status.set_visible(true);
@@ -826,19 +895,29 @@ impl GridPlayback {
                 }
             }
         }
-        let reconnect = {
+        let step = {
             let mut state = self.state.borrow_mut();
-            let due = state.playing
-                && state.retry_at.is_some_and(|at| Instant::now() >= at)
-                && state.cancel.is_none()
-                && state.player.is_none();
-            if due {
+            let step = next_step(
+                &Activity {
+                    playing: state.playing,
+                    streaming: state.cancel.is_some() || state.player.is_some(),
+                    paused: state.paused,
+                    hidden_since: state.hidden_since,
+                    retry_at: state.retry_at,
+                },
+                Instant::now(),
+            );
+            if step == Step::Reconnect {
                 state.retry_at = None;
             }
-            due
+            step
         };
-        if reconnect {
-            self.connect_camera();
+        match step {
+            Step::Pause => self.pause(),
+            Step::Reconnect => {
+                self.connect_camera();
+            }
+            Step::Wait => {}
         }
         if self.is_playing() {
             glib::ControlFlow::Continue
@@ -857,7 +936,73 @@ impl Drop for GridPlayback {
 
 #[cfg(test)]
 mod tests {
-    use super::lowest_resolution_profile;
+    use std::time::{Duration, Instant};
+
+    use super::{Activity, HIDDEN_GRACE, Step, lowest_resolution_profile, next_step};
+
+    #[test]
+    fn reconnects_when_a_failure_delay_has_passed() {
+        let now = Instant::now();
+        let waiting = Activity {
+            playing: true,
+            streaming: false,
+            paused: false,
+            hidden_since: None,
+            retry_at: Some(now + Duration::from_secs(2)),
+        };
+        assert_eq!(next_step(&waiting, now), Step::Wait);
+        assert_eq!(
+            next_step(&waiting, now + Duration::from_secs(2)),
+            Step::Reconnect
+        );
+        let stopped = Activity {
+            playing: false,
+            ..waiting
+        };
+        assert_eq!(
+            next_step(&stopped, now + Duration::from_secs(2)),
+            Step::Wait
+        );
+    }
+
+    #[test]
+    fn pauses_a_hidden_tile_and_resumes_it_when_seen() {
+        let now = Instant::now();
+        let hidden = Activity {
+            playing: true,
+            streaming: true,
+            paused: false,
+            hidden_since: Some(now),
+            retry_at: None,
+        };
+        assert_eq!(next_step(&hidden, now + HIDDEN_GRACE / 2), Step::Wait);
+        assert_eq!(next_step(&hidden, now + HIDDEN_GRACE), Step::Pause);
+        // A tile waiting to reconnect pauses as well, instead of reconnecting
+        // out of view.
+        let waiting = Activity {
+            streaming: false,
+            retry_at: Some(now),
+            ..hidden
+        };
+        assert_eq!(next_step(&waiting, now + HIDDEN_GRACE / 2), Step::Wait);
+        assert_eq!(next_step(&waiting, now + HIDDEN_GRACE), Step::Pause);
+        let paused = Activity {
+            streaming: false,
+            paused: true,
+            ..hidden
+        };
+        assert_eq!(next_step(&paused, now + HIDDEN_GRACE * 2), Step::Wait);
+        let seen = Activity {
+            hidden_since: None,
+            ..paused
+        };
+        assert_eq!(next_step(&seen, now), Step::Reconnect);
+        let stopped = Activity {
+            playing: false,
+            ..hidden
+        };
+        assert_eq!(next_step(&stopped, now + HIDDEN_GRACE), Step::Wait);
+    }
 
     fn profile(token: &str, width: Option<u32>, height: Option<u32>) -> onvif::Profile {
         onvif::Profile {
