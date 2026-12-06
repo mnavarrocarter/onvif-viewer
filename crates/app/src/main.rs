@@ -435,16 +435,32 @@ impl Library {
         controls.append(playback.snapshot_button());
         controls.append(playback.record_button());
         let choices = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        choices.set_margin_top(6);
         choices.set_margin_bottom(6);
-        choices.set_margin_start(6);
-        choices.set_margin_end(6);
+        // Tiles always play the lowest-resolution profile to keep the grid
+        // light; this choice is the profile the camera window opens with.
+        let heading = gtk::Label::new(Some("Camera Window Profile"));
+        heading.add_css_class("heading");
+        heading.set_xalign(0.0);
+        let explanation = gtk::Label::new(Some(
+            "Opening the camera shows this profile. Grid tiles always play the lowest resolution.",
+        ));
+        explanation.add_css_class("dim-label");
+        explanation.set_wrap(true);
+        explanation.set_max_width_chars(32);
+        explanation.set_xalign(0.0);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        menu.set_margin_top(6);
+        menu.set_margin_start(6);
+        menu.set_margin_end(6);
+        menu.append(&heading);
+        menu.append(&explanation);
+        menu.append(&choices);
         let popover = gtk::Popover::new();
-        popover.set_child(Some(&choices));
+        popover.set_child(Some(&menu));
         let profiles = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .popover(&popover)
-            .tooltip_text("Select Profile")
+            .tooltip_text("Camera Window Profile")
             .build();
         profiles.add_css_class("flat");
         profiles.add_css_class("circular");
