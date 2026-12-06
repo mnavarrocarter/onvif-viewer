@@ -11,6 +11,11 @@ use crate::storage::Source;
 use crate::timer::SingleTimer;
 
 const PTZ_RENEW_INTERVAL: Duration = Duration::from_millis(500);
+/// How long the worker waits for a stop when it leaves a camera. The camera
+/// also stops by itself once the movement's timeout expires.
+const PTZ_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const RECONNECT_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct PtzTarget {
@@ -26,9 +31,16 @@ struct PtzRequest {
     shutdown: bool,
 }
 
+#[derive(Debug)]
 enum PtzEvent {
     Supported(u64, bool),
+    /// Pan and tilt failed, and stay off until the target changes.
     Error(u64, String),
+    /// The camera stopped answering, and the worker reconnects by itself. The
+    /// message comes with the first failure of a series only.
+    Reconnecting(u64, Option<String>),
+    /// Another viewer controls the camera. Movement starts once it stops.
+    Busy(u64),
 }
 
 /// Connects to the target's camera and asks whether its profile supports
@@ -80,122 +92,233 @@ fn spawn_support_check(
     Ok((event_rx, cancel_tx))
 }
 
+/// The camera the worker is connected to.
+struct Connection {
+    camera: onvif::Camera,
+    token: String,
+    generation: u64,
+    camera_id: u64,
+}
+
+/// When the worker next connects to a camera that stopped answering.
+struct Retry {
+    generation: u64,
+    at: tokio::time::Instant,
+    /// The wait after the next failure.
+    next_delay: Duration,
+}
+
+/// What the worker knows about failures of the current target.
+#[derive(Default)]
+struct Failures {
+    /// A target whose pan and tilt are unsupported or failed for good.
+    unavailable: Option<u64>,
+    retry: Option<Retry>,
+}
+
+impl Failures {
+    /// Records a failure. Network errors are retried with a growing delay;
+    /// any other error turns pan and tilt off until the target changes.
+    fn record(&mut self, generation: u64, error: onvif::Error, events: &mpsc::Sender<PtzEvent>) {
+        if !error.is_network() {
+            self.unavailable = Some(generation);
+            let _ = events.send(PtzEvent::Error(generation, error.to_string()));
+            return;
+        }
+        let previous = self
+            .retry
+            .take()
+            .filter(|retry| retry.generation == generation);
+        let delay = previous
+            .as_ref()
+            .map_or(RECONNECT_MIN, |retry| retry.next_delay);
+        self.retry = Some(Retry {
+            generation,
+            at: tokio::time::Instant::now() + delay,
+            next_delay: (delay * 2).min(RECONNECT_MAX),
+        });
+        let message = previous.is_none().then(|| error.to_string());
+        let _ = events.send(PtzEvent::Reconnecting(generation, message));
+    }
+
+    /// When the next connection attempt to this target may start.
+    fn retry_at(&self, generation: u64) -> Option<tokio::time::Instant> {
+        self.retry
+            .as_ref()
+            .filter(|retry| retry.generation == generation)
+            .map(|retry| retry.at)
+    }
+}
+
+/// Returns once the target changes or the control shuts down. It watches a
+/// copy of the receiver, so the worker still sees every change itself.
+async fn retargeted(mut requests: watch::Receiver<PtzRequest>, generation: u64) {
+    while requests.changed().await.is_ok() {
+        let request = requests.borrow();
+        if request.shutdown
+            || request.target.as_ref().map(|target| target.generation) != Some(generation)
+        {
+            return;
+        }
+    }
+}
+
+/// Stops a camera the worker is leaving, without waiting long for it.
+async fn stop_before_leaving(
+    connection: &Connection,
+    lease: &mut Option<crate::ptz_lease::Lease>,
+    events: &mpsc::Sender<PtzEvent>,
+) {
+    let stop = connection.camera.ptz_stop(&connection.token);
+    match tokio::time::timeout(PTZ_STOP_TIMEOUT, stop).await {
+        Ok(Ok(())) => {
+            if let Some(lease) = lease.take() {
+                lease.stopped();
+            }
+        }
+        Ok(Err(error)) => {
+            lease.take();
+            let _ = events.send(PtzEvent::Error(connection.generation, error.to_string()));
+        }
+        // The lease is released once the movement's timeout has passed.
+        Err(_) => {
+            lease.take();
+        }
+    }
+}
+
 // One worker serializes movement and stop requests across profile changes.
+// Every camera request is abandoned when the request changes, so a new
+// direction, a new target or shutdown never waits for a slow camera.
 async fn run_ptz(mut requests: watch::Receiver<PtzRequest>, events: mpsc::Sender<PtzEvent>) {
-    let mut current: Option<(onvif::Camera, String, u64, u64)> = None;
+    let mut connection: Option<Connection> = None;
     let mut lease: Option<crate::ptz_lease::Lease> = None;
     let mut moving = false;
-    let mut failed_generation = None;
+    let mut busy_reported = false;
+    let mut failures = Failures::default();
     loop {
         let request = requests.borrow_and_update().clone();
+        // The control is gone once its sender is dropped.
+        let shutdown = request.shutdown || requests.has_changed().is_err();
         let generation = request.target.as_ref().map(|target| target.generation);
-        if current.as_ref().map(|(_, _, generation, _)| *generation) != generation
-            || request.shutdown
-        {
-            if let Some((camera, token, old_generation, _)) = current.take()
+        if shutdown || connection.as_ref().map(|c| c.generation) != generation {
+            if let Some(old) = connection.take()
                 && moving
             {
-                match camera.ptz_stop(&token).await {
-                    Ok(()) => {
-                        if let Some(lease) = lease.take() {
-                            lease.stopped();
-                        }
-                    }
-                    Err(error) => {
-                        lease.take();
-                        let _ = events.send(PtzEvent::Error(old_generation, error.to_string()));
-                    }
-                }
-                moving = false;
+                stop_before_leaving(&old, &mut lease, &events).await;
             }
-            if request.shutdown {
+            moving = false;
+            lease.take();
+            busy_reported = false;
+            if shutdown {
                 break;
             }
         }
-        if current.is_none()
-            && failed_generation != generation
-            && let Some(target) = &request.target
-        {
-            match check_support(target).await {
+        let Some(target) = &request.target else {
+            let _ = requests.changed().await;
+            continue;
+        };
+        let Some(current) = &connection else {
+            if failures.unavailable == Some(target.generation) {
+                let _ = requests.changed().await;
+                continue;
+            }
+            if let Some(at) = failures.retry_at(target.generation)
+                && tokio::time::Instant::now() < at
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(at) => {}
+                    _ = requests.changed() => {}
+                }
+                continue;
+            }
+            // Key presses do not abandon a connection attempt; a new target does.
+            let result = tokio::select! {
+                result = check_support(target) => result,
+                () = retargeted(requests.clone(), target.generation) => continue,
+            };
+            match result {
                 Ok((camera, supported)) => {
+                    failures.retry = None;
                     let _ = events.send(PtzEvent::Supported(target.generation, supported));
                     if supported {
-                        current = Some((
+                        connection = Some(Connection {
                             camera,
-                            target.token.clone(),
-                            target.generation,
-                            target.source.id,
-                        ));
+                            token: target.token.clone(),
+                            generation: target.generation,
+                            camera_id: target.source.id,
+                        });
                     } else {
-                        failed_generation = generation;
+                        failures.unavailable = Some(target.generation);
                     }
                 }
-                Err(error) => {
-                    failed_generation = generation;
-                    let _ = events.send(PtzEvent::Error(target.generation, error.to_string()));
-                }
+                Err(error) => failures.record(target.generation, error, &events),
             }
             continue;
-        }
-        if let Some((camera, token, generation, camera_id)) = &current {
-            let result = if request.direction != (0.0, 0.0) {
+        };
+        let result = if request.direction != (0.0, 0.0) {
+            if lease.is_none() {
+                lease = crate::ptz_lease::Lease::acquire(current.camera_id);
                 if lease.is_none() {
-                    lease = crate::ptz_lease::Lease::acquire(*camera_id);
-                    if lease.is_none() {
-                        failed_generation = Some(*generation);
-                        let _ = events.send(PtzEvent::Error(
-                            *generation,
-                            "Another viewer controls this camera.".into(),
-                        ));
-                        current = None;
-                        continue;
+                    // Another viewer is moving the camera. Keep trying while
+                    // the key is held, and say so once.
+                    if !busy_reported {
+                        busy_reported = true;
+                        let _ = events.send(PtzEvent::Busy(current.generation));
                     }
+                    tokio::select! {
+                        _ = tokio::time::sleep(PTZ_RENEW_INTERVAL) => {}
+                        _ = requests.changed() => {}
+                    }
+                    continue;
                 }
-                moving = true;
-                camera
-                    .ptz_move(token, request.direction.0, request.direction.1)
-                    .await
-            } else if moving {
-                moving = false;
-                let result = camera.ptz_stop(token).await;
-                if result.is_ok() {
+            }
+            busy_reported = false;
+            moving = true;
+            let (x, y) = request.direction;
+            tokio::select! {
+                result = current.camera.ptz_move(&current.token, x, y) => result,
+                _ = requests.changed() => continue,
+            }
+        } else if moving {
+            let result = tokio::select! {
+                result = current.camera.ptz_stop(&current.token) => result,
+                // Still moving, so the stop is sent again.
+                _ = requests.changed() => continue,
+            };
+            moving = false;
+            match result {
+                Ok(()) => {
                     if let Some(lease) = lease.take() {
                         lease.stopped();
                     }
-                } else {
+                }
+                Err(_) => {
                     lease.take();
                 }
-                result
-            } else {
-                if requests.changed().await.is_err() {
-                    break;
-                }
-                continue;
-            };
-            if let Err(error) = result {
-                // A failed move may still have reached the camera.
-                if moving {
-                    if let Err(stop_error) = camera.ptz_stop(token).await {
-                        lease.take();
-                        let _ = events.send(PtzEvent::Error(*generation, stop_error.to_string()));
-                    } else if let Some(lease) = lease.take() {
-                        lease.stopped();
-                    }
-                    moving = false;
-                }
-                failed_generation = Some(*generation);
-                let _ = events.send(PtzEvent::Error(*generation, error.to_string()));
-                current = None;
-                continue;
             }
+            result
+        } else {
+            busy_reported = false;
+            let _ = requests.changed().await;
+            continue;
+        };
+        if let Err(error) = result {
+            // A failed move may still have reached the camera.
+            if moving {
+                stop_before_leaving(current, &mut lease, &events).await;
+                moving = false;
+            }
+            let generation = current.generation;
+            connection = None;
+            failures.record(generation, error, &events);
+            continue;
         }
         if moving {
             tokio::select! {
-                _ = tokio::time::sleep(PTZ_RENEW_INTERVAL) => {},
-                changed = requests.changed() => if changed.is_err() { break; },
+                _ = tokio::time::sleep(PTZ_RENEW_INTERVAL) => {}
+                _ = requests.changed() => {}
             }
-        } else if requests.changed().await.is_err() {
-            break;
         }
     }
 }
@@ -459,6 +582,26 @@ impl PtzControl {
                     }));
                 }
             }
+            PtzEvent::Reconnecting(generation, error) => {
+                if generation == self.generation.get() {
+                    self.deactivate();
+                    self.button.set_sensitive(false);
+                    self.button.set_tooltip_text(Some(
+                        "Lost the connection to the camera; reconnecting pan and tilt…",
+                    ));
+                    if let Some(error) = error {
+                        (self.on_error)(error);
+                    }
+                }
+            }
+            PtzEvent::Busy(generation) => {
+                if generation == self.generation.get() {
+                    (self.on_error)(
+                        "Another viewer controls this camera. Pan and tilt start once it stops."
+                            .into(),
+                    );
+                }
+            }
             PtzEvent::Error(generation, error) => {
                 if generation == self.generation.get() || generation == 0 {
                     self.deactivate();
@@ -568,5 +711,192 @@ mod tests {
         ));
         assert!(cancelled.elapsed() < Duration::from_secs(2));
         drop(silent);
+    }
+
+    /// A camera with continuous pan and tilt that answers by SOAP action and
+    /// reports each action it answers. It drops the first `refuse`
+    /// connections without answering, like a camera that is restarting.
+    fn mock_camera(refuse: usize) -> (String, Receiver<String>) {
+        use std::io::{Read, Write};
+
+        const SCHEMA: &str = "http://www.onvif.org/ver10/schema";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (actions_tx, actions_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                if index < refuse {
+                    continue;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                let body_start = loop {
+                    let Ok(n @ 1..) = stream.read(&mut buffer) else {
+                        return;
+                    };
+                    request.extend_from_slice(&buffer[..n]);
+                    if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..body_start]).into_owned();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while request.len() < body_start + length {
+                    let Ok(n @ 1..) = stream.read(&mut buffer) else {
+                        return;
+                    };
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let action = headers
+                    .split("action=\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .and_then(|action| action.rsplit('/').next())
+                    .unwrap_or_default()
+                    .to_owned();
+                let body = match action.as_str() {
+                    "GetDeviceInformation" => "<d:GetDeviceInformationResponse><d:Manufacturer>M</d:Manufacturer><d:Model>M</d:Model><d:FirmwareVersion>1</d:FirmwareVersion><d:SerialNumber>1</d:SerialNumber></d:GetDeviceInformationResponse>".to_owned(),
+                    "GetServices" => "<d:GetServicesResponse><d:Service><d:Namespace>http://www.onvif.org/ver10/media/wsdl</d:Namespace><d:XAddr>/media</d:XAddr></d:Service><d:Service><d:Namespace>http://www.onvif.org/ver20/ptz/wsdl</d:Namespace><d:XAddr>/ptz</d:XAddr></d:Service></d:GetServicesResponse>".to_owned(),
+                    "GetProfiles" => "<m:GetProfilesResponse><m:Profiles token='profile'><t:Name>Main</t:Name><t:PTZConfiguration token='ptz'/></m:Profiles></m:GetProfilesResponse>".to_owned(),
+                    "GetConfigurationOptions" => "<p:GetConfigurationOptionsResponse><p:PTZConfigurationOptions><t:Spaces><t:ContinuousPanTiltVelocitySpace><t:URI>urn:space</t:URI><t:XRange><t:Min>-1</t:Min><t:Max>1</t:Max></t:XRange><t:YRange><t:Min>-1</t:Min><t:Max>1</t:Max></t:YRange></t:ContinuousPanTiltVelocitySpace></t:Spaces><t:PTZTimeout><t:Min>PT1S</t:Min><t:Max>PT10S</t:Max></t:PTZTimeout></p:PTZConfigurationOptions></p:GetConfigurationOptionsResponse>".to_owned(),
+                    "ContinuousMove" => "<p:ContinuousMoveResponse/>".to_owned(),
+                    "Stop" => "<p:StopResponse/>".to_owned(),
+                    // No clock: the client then uses its own.
+                    _ => String::new(),
+                };
+                let status = if body.is_empty() {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:d='http://www.onvif.org/ver10/device/wsdl' xmlns:m='http://www.onvif.org/ver10/media/wsdl' xmlns:p='http://www.onvif.org/ver20/ptz/wsdl' xmlns:t='{SCHEMA}'><s:Body>{body}</s:Body></s:Envelope>"
+                );
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                if actions_tx.send(action).is_err() {
+                    return;
+                }
+            }
+        });
+        (address, actions_rx)
+    }
+
+    /// Runs the worker on its own thread, as the control does.
+    fn spawn_worker(
+        request: PtzRequest,
+    ) -> (
+        watch::Sender<PtzRequest>,
+        Receiver<PtzEvent>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (request_tx, request_rx) = watch::channel(request);
+        let (event_tx, event_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_ptz(request_rx, event_tx));
+        });
+        (request_tx, event_rx, worker)
+    }
+
+    fn wait_for_action(actions: &Receiver<String>, wanted: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match actions.recv_timeout(left) {
+                Ok(action) if action == wanted => return,
+                Ok(_) => {}
+                Err(error) => panic!("no {wanted} request: {error}"),
+            }
+        }
+    }
+
+    fn join_quickly(worker: std::thread::JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "the worker did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_interrupts_a_connection_attempt() {
+        // A camera that accepts the connection but never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", silent.local_addr().unwrap());
+        let (request, _events, worker) = spawn_worker(PtzRequest {
+            target: Some(target(address)),
+            ..PtzRequest::default()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        request.send_modify(|request| request.shutdown = true);
+        join_quickly(worker);
+        drop(silent);
+    }
+
+    #[test]
+    fn network_errors_reconnect_instead_of_disabling() {
+        let (address, actions) = mock_camera(1);
+        let (request, events, worker) = spawn_worker(PtzRequest {
+            target: Some(target(address)),
+            ..PtzRequest::default()
+        });
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            matches!(event, PtzEvent::Reconnecting(7, Some(_))),
+            "{event:?}"
+        );
+        // The retry after a second succeeds and turns pan and tilt back on.
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(7, true)), "{event:?}");
+        request.send_modify(|request| request.direction = (0.5, 0.0));
+        wait_for_action(&actions, "ContinuousMove");
+        request.send_modify(|request| request.shutdown = true);
+        wait_for_action(&actions, "Stop");
+        join_quickly(worker);
+    }
+
+    #[test]
+    fn a_busy_camera_waits_for_the_other_viewer() {
+        let (address, actions) = mock_camera(0);
+        let mut target = target(address);
+        target.source.id = 0x5054_5a5f_4255_5359;
+        let other_viewer = crate::ptz_lease::Lease::acquire(target.source.id).unwrap();
+        let (request, events, worker) = spawn_worker(PtzRequest {
+            target: Some(target),
+            direction: (0.0, -0.5),
+            ..PtzRequest::default()
+        });
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(7, true)), "{event:?}");
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Busy(7)), "{event:?}");
+        // The other viewer stops, and the held key now moves the camera.
+        other_viewer.stopped();
+        wait_for_action(&actions, "ContinuousMove");
+        request.send_modify(|request| request.direction = (0.0, 0.0));
+        wait_for_action(&actions, "Stop");
+        // Busy was reported once, and nothing failed.
+        assert!(events.try_recv().is_err());
+        request.send_modify(|request| request.shutdown = true);
+        join_quickly(worker);
     }
 }
