@@ -1,5 +1,10 @@
 //! HTTP and signaling run off the GTK thread. Camera data is copied at refresh.
-use crate::{storage::Source, web_config::Config, web_ptz::PtzLeases, web_security};
+use crate::{
+    storage::Source,
+    web_config::Config,
+    web_ptz::PtzLeases,
+    web_security::{self, Login},
+};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, Path, Request, State},
@@ -260,33 +265,39 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip());
     // A request without credentials is how a browser asks for the login prompt, so
-    // only attempts that supply credentials count, and only they are throttled.
-    if auth.is_some()
-        && let Some(wait) = app.logins.retry_after(client, Instant::now())
-    {
-        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, seconds.to_string())],
-            format!("Too many failed sign-in attempts. Try again in {seconds} s."),
-        )
-            .into_response();
-    }
-    if !web_security::authenticate(auth, &app.config.username, &app.config.password) {
-        if auth.is_some() {
-            app.logins.failed(client, Instant::now());
+    // only attempts that supply credentials are counted and throttled.
+    let login = match auth {
+        Some(_) => app.logins.attempt(client, Instant::now(), || {
+            web_security::authenticate(auth, &app.config.username, &app.config.password)
+        }),
+        None => Login::Denied {
+            slow_down: Duration::ZERO,
+        },
+    };
+    match login {
+        Login::Allowed => {}
+        Login::Wait(wait) => {
+            let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, seconds.to_string())],
+                format!("Too many failed sign-in attempts. Try again in {seconds} s."),
+            )
+                .into_response();
         }
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                "Basic realm=\"ONVIF LAN viewer\", charset=\"UTF-8\"",
-            )],
-            "Authentication required",
-        )
-            .into_response();
+        Login::Denied { slow_down } => {
+            tokio::time::sleep(slow_down).await;
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    "Basic realm=\"ONVIF LAN viewer\", charset=\"UTF-8\"",
+                )],
+                "Authentication required",
+            )
+                .into_response();
+        }
     }
-    app.logins.succeeded(client);
     if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
         let origin = req
             .headers()
