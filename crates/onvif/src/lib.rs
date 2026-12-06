@@ -544,12 +544,7 @@ impl Camera {
         let response = response_node(&doc, self.media_namespace, "GetStreamUriResponse")?;
         let uri = descendant_text(response, "Uri")
             .ok_or_else(|| error("Camera returned no stream URI"))?;
-        let parsed =
-            Url::parse(&uri).map_err(|_| error("Camera returned an invalid stream URI"))?;
-        if parsed.scheme() != "rtsp" && parsed.scheme() != "rtsps" {
-            return Err(error("Camera returned a stream URI that is not RTSP"));
-        }
-        Ok(uri)
+        stream_url(&uri, &self.session.device_url)
     }
 }
 
@@ -637,6 +632,46 @@ fn validate_service_url(url: &Url) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+fn same_host(a: &Url, b: &Url) -> bool {
+    match (a.host_str(), b.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Resolve a service address the camera reported against the device address
+/// the user entered. Cameras behind NAT or port forwarding report their own
+/// internal address, so a service on another host is reached through the
+/// entered scheme, host and port instead. A camera reached over HTTPS is
+/// never contacted over plain HTTP.
+fn service_url(base: &Url, address: &str) -> Option<Url> {
+    let mut url = base.join(address).ok()?;
+    validate_service_url(&url).ok()?;
+    let downgrade = base.scheme() == "https" && url.scheme() == "http";
+    if !same_host(&url, base) || downgrade {
+        url.set_scheme(base.scheme()).ok()?;
+        url.set_host(base.host_str()).ok()?;
+        url.set_port(base.port()).ok()?;
+    }
+    Some(url)
+}
+
+/// Check the stream URI the camera reported, and point it at the host the
+/// user entered when the camera reported another, such as its address behind
+/// NAT. The RTSP port is kept: it is not the port of the device service.
+fn stream_url(uri: &str, base: &Url) -> Result<String, Error> {
+    let mut url = Url::parse(uri).map_err(|_| error("Camera returned an invalid stream URI"))?;
+    if url.scheme() != "rtsp" && url.scheme() != "rtsps" {
+        return Err(error("Camera returned a stream URI that is not RTSP"));
+    }
+    if same_host(&url, base) {
+        return Ok(uri.to_owned());
+    }
+    url.set_host(base.host_str())
+        .map_err(|_| error("Camera returned an invalid stream URI"))?;
+    Ok(url.into())
 }
 
 fn escape(value: &str) -> String {
@@ -870,8 +905,7 @@ fn parse_capabilities(xml: &str, base: &Url) -> Result<((Url, &'static str), Opt
         let service = capabilities
             .children()
             .find(|n| n.is_element() && n.tag_name().name() == name)?;
-        let url = base.join(&descendant_text(service, "XAddr")?).ok()?;
-        validate_service_url(&url).is_ok().then_some(url)
+        service_url(base, &descendant_text(service, "XAddr")?)
     };
     let media = address("Media")
         .ok_or_else(|| error("Camera did not advertise a usable ONVIF media service"))?;
@@ -921,12 +955,9 @@ fn parse_services(xml: &str, base: &Url) -> Result<(Url, &'static str), Error> {
         let Some(address) = descendant_text(service, "XAddr") else {
             continue;
         };
-        let Ok(url) = base.join(&address) else {
+        let Some(url) = service_url(base, &address) else {
             continue;
         };
-        if validate_service_url(&url).is_err() {
-            continue;
-        }
         if namespace == MEDIA {
             return Ok((url, MEDIA));
         }
@@ -969,9 +1000,8 @@ fn parse_ptz_service(xml: &str, base: &Url) -> Result<Option<Url>, Error> {
         if descendant_text(service, "Namespace").as_deref() != Some(PTZ) {
             continue;
         }
-        if let Some(url) = descendant_text(service, "XAddr")
-            .and_then(|address| base.join(&address).ok())
-            .filter(|url| validate_service_url(url).is_ok())
+        if let Some(url) =
+            descendant_text(service, "XAddr").and_then(|address| service_url(base, &address))
         {
             return Ok(Some(url));
         }
@@ -1349,6 +1379,58 @@ mod tests {
             "<d:GetCapabilitiesResponse><d:Capabilities><t:PTZ><t:XAddr>/ptz</t:XAddr></t:PTZ></d:Capabilities></d:GetCapabilitiesResponse>",
         );
         assert!(parse_capabilities(&no_media, &base).is_err());
+    }
+
+    #[test]
+    fn reported_addresses_use_the_entered_host_and_keep_https() {
+        let resolve = |base: &str, address: &str| {
+            service_url(&Url::parse(base).unwrap(), address).map(String::from)
+        };
+        let nat = "http://public.example:8080/onvif/device_service";
+        assert_eq!(
+            resolve(nat, "http://192.168.1.10/onvif/media").as_deref(),
+            Some("http://public.example:8080/onvif/media")
+        );
+        assert_eq!(
+            resolve(nat, "/onvif/ptz").as_deref(),
+            Some("http://public.example:8080/onvif/ptz")
+        );
+        // Another port on the same host is a separate service, not NAT.
+        assert_eq!(
+            resolve(nat, "http://PUBLIC.example:8081/media").as_deref(),
+            Some("http://public.example:8081/media")
+        );
+        let secure = "https://camera:8443/onvif/device_service";
+        assert_eq!(
+            resolve(secure, "http://camera/onvif/media").as_deref(),
+            Some("https://camera:8443/onvif/media")
+        );
+        assert_eq!(
+            resolve(secure, "https://camera:9443/onvif/media").as_deref(),
+            Some("https://camera:9443/onvif/media")
+        );
+        assert_eq!(
+            resolve(
+                "https://[fd00::1]/onvif/device_service",
+                "http://10.0.0.2/onvif/media"
+            )
+            .as_deref(),
+            Some("https://[fd00::1]/onvif/media")
+        );
+        assert_eq!(resolve(secure, "ftp://camera/onvif/media"), None);
+        assert_eq!(resolve(secure, "http://user:pw@camera/onvif/media"), None);
+
+        let base = Url::parse(nat).unwrap();
+        assert_eq!(
+            stream_url("rtsp://user:pw@192.168.1.10:554/live?a=1", &base).unwrap(),
+            "rtsp://user:pw@public.example:554/live?a=1"
+        );
+        assert_eq!(
+            stream_url("rtsps://PUBLIC.example/Live%20One", &base).unwrap(),
+            "rtsps://PUBLIC.example/Live%20One"
+        );
+        assert!(stream_url("http://public.example/live", &base).is_err());
+        assert!(stream_url("not a uri", &base).is_err());
     }
 
     #[test]
@@ -1895,7 +1977,7 @@ mod tests {
         assert_eq!(camera.profiles[0].token, "one&two");
         assert_eq!(
             camera.stream_uri(&camera.profiles[0].token).await.unwrap(),
-            "rtsp://camera/live"
+            format!("rtsp://{}/live", address.split(':').next().unwrap())
         );
         assert!(!camera.ptz_supported("fixed").await.unwrap());
         assert!(camera.ptz_supported("one&two").await.unwrap());
