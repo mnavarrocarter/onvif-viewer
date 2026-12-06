@@ -9,7 +9,8 @@ use std::sync::{Arc, RwLock, mpsc};
 type Reply = mpsc::Sender<Result<(), String>>;
 enum Command {
     Apply(Config, Reply),
-    Shutdown,
+    /// The sender is dropped once the server has stopped.
+    Shutdown(mpsc::Sender<()>),
 }
 #[derive(Clone)]
 pub struct Controller {
@@ -36,7 +37,11 @@ impl Controller {
                         Command::Apply(config, reply) => {
                             let _ = reply.send(apply(&mut server, config, &shared));
                         }
-                        Command::Shutdown => break,
+                        Command::Shutdown(done) => {
+                            drop(server.take());
+                            drop(done);
+                            break;
+                        }
                     }
                 }
             })
@@ -55,8 +60,12 @@ impl Controller {
         }
         rx
     }
-    pub fn shutdown(&self) {
-        let _ = self.commands.send(Command::Shutdown);
+    /// Stops the server. The returned receiver disconnects once it has stopped, after
+    /// stopping every pan/tilt movement it started.
+    pub fn shutdown(&self) -> mpsc::Receiver<()> {
+        let (done, stopped) = mpsc::channel();
+        let _ = self.commands.send(Command::Shutdown(done));
+        stopped
     }
 }
 fn apply(

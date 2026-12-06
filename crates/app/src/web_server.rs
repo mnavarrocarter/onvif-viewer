@@ -10,6 +10,7 @@ use axum::{
 };
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
 use serde::Deserialize;
@@ -72,6 +73,11 @@ const LIMITS: Limits = Limits {
     header_read_timeout: Duration::from_secs(10),
     max_connections: 64,
 };
+/// How long requests in progress may take to finish when the server stops.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the server waits for cameras to acknowledge Stop when it stops. A camera
+/// that never answers still stops at the end of the move's ONVIF timeout.
+const PTZ_STOP_DEADLINE: Duration = Duration::from_secs(10);
 
 pub struct Server {
     stop: Option<oneshot::Sender<()>>,
@@ -166,11 +172,13 @@ fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server
                     }
                 });
                 serve(listener, router, limits, stopped).await;
-                // Unlike `remove_session`, wait here: the runtime and any background
-                // tasks end with this function.
+                // No request handler runs any more. Unlike `remove_session`, wait for
+                // the cleanup: the runtime and its background tasks end with this
+                // function, and dropping a moving camera's last command would leave it
+                // moving until the camera's own timeout.
                 let sessions: Vec<_> = app.sessions.lock().await.drain().collect();
-                for (id, session) in sessions {
-                    app.ptz.stop_session(&id).await;
+                let _ = tokio::time::timeout(PTZ_STOP_DEADLINE, app.ptz.stop_all()).await;
+                for (_, session) in sessions {
                     let _ = drop_blocking(session).await;
                 }
             });
@@ -182,8 +190,9 @@ fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server
     })
 }
 
-/// Serves HTTP/1.1 until `stopped` resolves. Unlike `axum::serve`, this bounds how
-/// long a client may take to send a request head and how many connections it may hold.
+/// Serves HTTP/1.1 until `stopped` resolves, then lets requests in progress finish for
+/// up to `SHUTDOWN_GRACE` and drops the rest. Unlike `axum::serve`, this bounds how long
+/// a client may take to send a request head and how many connections it may hold.
 async fn serve(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -195,6 +204,7 @@ async fn serve(
     http.timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
     let mut connections = tokio::task::JoinSet::new();
+    let graceful = GracefulShutdown::new();
     loop {
         let permit = tokio::select! {
             permit = slots.clone().acquire_owned() => permit.expect("the semaphore is never closed"),
@@ -211,10 +221,10 @@ async fn serve(
             },
             _ = &mut stopped => break,
         };
-        let connection = http.serve_connection(
+        let connection = graceful.watch(http.serve_connection(
             TokioIo::new(stream),
             TowerToHyperService::new(router.clone()),
-        );
+        ));
         connections.spawn(async move {
             let _ = connection.await;
             drop(permit);
@@ -222,6 +232,9 @@ async fn serve(
         // Reap finished connections so the set does not grow without bound.
         while connections.try_join_next().is_some() {}
     }
+    drop(listener);
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, graceful.shutdown()).await;
+    connections.shutdown().await;
 }
 
 async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -609,7 +622,49 @@ mod tests {
         );
     }
 
+    fn test_source(id: u64, address: String) -> Source {
+        Source {
+            id,
+            name: format!("Camera {id}"),
+            address,
+            username: "user".into(),
+            password: "password".into(),
+            model: String::new(),
+            serial: String::new(),
+            profiles: vec![onvif::Profile {
+                token: "profile".into(),
+                name: "Profile".into(),
+                width: None,
+                height: None,
+                codec: Some("H264".into()),
+                audio_codec: None,
+            }],
+            selected_profile: None,
+            needs_credentials: false,
+            invalid_address: false,
+        }
+    }
+    /// A camera address that accepts connections and closes each one after `delay`.
+    fn slow_camera(delay: Duration) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = format!(
+            "http://127.0.0.1:{}/onvif/device_service",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    drop(stream);
+                });
+            }
+        });
+        address
+    }
     fn test_server(limits: Limits) -> (Server, u16) {
+        test_server_with(limits, Vec::new())
+    }
+    fn test_server_with(limits: Limits, sources: Vec<Source>) -> (Server, u16) {
         let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -620,7 +675,7 @@ mod tests {
                 username: "user".into(),
                 password: "pass".into(),
             },
-            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(RwLock::new(sources)),
             limits,
         )
         .unwrap();
@@ -630,6 +685,34 @@ mod tests {
         format!(
             "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
         )
+    }
+
+    #[test]
+    fn stopping_lets_requests_in_progress_finish() {
+        let camera = test_source(1, slow_camera(Duration::from_millis(1500)));
+        let (server, port) = test_server_with(LIMITS, vec![camera]);
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        socket
+            .write_all(
+                format!(
+                    "GET /api/cameras HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // Stop while the request waits for the camera.
+        std::thread::sleep(Duration::from_millis(300));
+        let stopping = std::thread::spawn(move || drop(server));
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("Camera 1"));
+        stopping.join().unwrap();
+        // The listener is closed once the server has stopped.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 
     #[test]
