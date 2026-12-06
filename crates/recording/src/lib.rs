@@ -19,6 +19,13 @@ use gstreamer as gst;
 
 const RTSP_LATENCY_MS: u32 = 500;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a stop waits for the camera side to pass end-of-stream on before
+/// the muxer's tracks are ended directly.
+const EOS_FALLBACK: Duration = Duration::from_secs(5);
+/// Failed recordings smaller than this are removed. A Matroska header with no
+/// media is a few hundred bytes, and a fraction of a second of video is not
+/// worth keeping.
+const MIN_RECORDING_BYTES: u64 = 4096;
 /// How long to wait for the camera's other tracks after the first one starts.
 /// rtspsrc only reports "all tracks added" once every listed track has sent a
 /// packet, and many cameras list an audio track they never send.
@@ -29,6 +36,8 @@ pub struct Request {
     pub uri: String,
     pub username: String,
     pub password: String,
+    /// A new file for the recording; see [`validate_destination`]. It is
+    /// removed again if the recording fails before saving usable media.
     pub destination: PathBuf,
 }
 
@@ -91,19 +100,25 @@ fn run(
 ) -> Result<(), String> {
     gst::init().map_err(|_| "Could not initialize GStreamer for recording.".to_owned())?;
     let (pipeline, gate) = build_pipeline(&request, TRACK_SETTLE)?;
-    record(&pipeline, &gate, commands, events)
+    record(&pipeline, &gate, &request.destination, commands, events)
 }
 
 /// Runs a built pipeline until the recording ends, then shuts it down so the
 /// file is closed on every outcome. `Ok` means the container was finalized.
+/// A failed recording that saved no usable media is removed, so its file
+/// name can be used again.
 fn record(
     pipeline: &gst::Pipeline,
     gate: &TrackGate,
+    destination: &Path,
     commands: Receiver<Command>,
     events: &Sender<Event>,
 ) -> Result<(), String> {
     let result = drive(pipeline, gate, commands, events);
     let _ = pipeline.set_state(gst::State::Null);
+    if result.is_err() {
+        remove_if_empty(destination);
+    }
     result
 }
 
@@ -116,6 +131,12 @@ fn drive(
     let bus = pipeline
         .bus()
         .ok_or_else(|| "Could not monitor the recording pipeline.".to_owned())?;
+    let mux = pipeline
+        .by_name("mux")
+        .ok_or_else(|| "Could not configure the recording muxer.".to_owned())?;
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| "Could not configure the recording destination.".to_owned())?;
     if pipeline.set_state(gst::State::Playing).is_err() {
         return Err(start_error(&bus));
     }
@@ -123,6 +144,9 @@ fn drive(
     let mut announced = false;
     let mut stopping_since = None;
     let mut eos_sent = false;
+    let mut muxer_finished = false;
+    // A camera-side error that is being recovered from by finishing the file.
+    let mut failure: Option<String> = None;
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) | Err(TryRecvError::Disconnected) if stopping_since.is_none() => {
@@ -136,22 +160,60 @@ fn drive(
         // It waits until the pipeline is playing: sending it while the sink
         // is still prerolling can deadlock, because the event holds the
         // pipeline's state lock that completing the preroll needs.
-        if stopping_since.is_some() && announced && !eos_sent {
+        if stopping_since.is_some() && announced && !eos_sent && !muxer_finished {
             if !pipeline.send_event(gst::event::Eos::new()) {
                 return Err("Could not finalize the recording.".into());
             }
             eos_sent = true;
         }
-        if stopping_since.is_some_and(|started| started.elapsed() > STOP_TIMEOUT) {
-            return Err("Timed out while finalizing the recording.".into());
+        if let Some(since) = stopping_since {
+            // The camera side may never pass EOS on, for example when its
+            // connection stalled, so end the tracks at the muxer instead.
+            if !muxer_finished && since.elapsed() > EOS_FALLBACK {
+                finish_muxer(&mux);
+                muxer_finished = true;
+            }
+            if since.elapsed() > STOP_TIMEOUT {
+                return Err(
+                    failure.unwrap_or_else(|| "Timed out while finalizing the recording.".into())
+                );
+            }
         }
         gate.open_if_settled(Instant::now());
         if let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
             match message.view() {
                 gst::MessageView::Error(error) => {
-                    return Err(format!("Recording failed: {}", error.error()));
+                    let message = format!("Recording failed: {}", error.error());
+                    let from_muxer_or_file = error.src().is_some_and(|source| {
+                        source == mux.upcast_ref::<gst::Object>()
+                            || source == sink.upcast_ref::<gst::Object>()
+                    });
+                    // Once the muxer has written its header, a camera that
+                    // fails mid-recording should not cost the part already
+                    // recorded: end the file cleanly so it keeps its index.
+                    // The camera side often reports several errors as it
+                    // shuts down; only the first one is kept.
+                    if !announced || from_muxer_or_file {
+                        return Err(failure.unwrap_or(message));
+                    }
+                    if failure.is_none() {
+                        gate.open();
+                        if !muxer_finished {
+                            finish_muxer(&mux);
+                            muxer_finished = true;
+                        }
+                        stopping_since.get_or_insert_with(Instant::now);
+                        failure = Some(message);
+                    }
                 }
-                gst::MessageView::Eos(..) => return Ok(()),
+                gst::MessageView::Eos(..) => {
+                    return match failure {
+                        Some(message) => Err(format!(
+                            "{message} The part recorded before the error was saved."
+                        )),
+                        None => Ok(()),
+                    };
+                }
                 gst::MessageView::StateChanged(state)
                     if state
                         .src()
@@ -165,6 +227,29 @@ fn drive(
                 _ => {}
             }
         }
+    }
+}
+
+/// Ends every track at the muxer itself, so it writes its index even when the
+/// camera side can no longer deliver end-of-stream. Each track is ended from
+/// its own thread: a track's streaming thread may hold that track while it
+/// waits for another one, and the pipeline's shutdown releases any that stay
+/// blocked.
+fn finish_muxer(mux: &gst::Element) {
+    for pad in mux.sink_pads() {
+        let _ = thread::Builder::new()
+            .name("recording-eos".into())
+            .spawn(move || pad.send_event(gst::event::Eos::new()));
+    }
+}
+
+/// Removes a recording that holds no usable media, such as the empty file a
+/// camera that could not be reached leaves behind.
+fn remove_if_empty(path: &Path) {
+    if std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() < MIN_RECORDING_BYTES)
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -412,7 +497,12 @@ mod tests {
     }
 
     /// Adds a camera track as rtspsrc's pad-added handler would.
-    fn add_track(pipeline: &gst::Pipeline, gate: &TrackGate, camera: &str, branch: &str) {
+    fn add_track(
+        pipeline: &gst::Pipeline,
+        gate: &TrackGate,
+        camera: &str,
+        branch: &str,
+    ) -> gst::Bin {
         let source = gst::parse::bin_from_description(camera, true).unwrap();
         pipeline.add(&source).unwrap();
         add_recording_stream(
@@ -424,17 +514,21 @@ mod tests {
         )
         .unwrap();
         source.sync_state_with_parent().unwrap();
+        source
     }
 
     /// Runs the recording worker loop on `pipeline` in the background.
     fn spawn_worker(
         pipeline: gst::Pipeline,
         gate: Arc<TrackGate>,
+        path: &Path,
     ) -> (Sender<Command>, Receiver<Event>, thread::JoinHandle<()>) {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
+        let path = path.to_owned();
         let worker = thread::spawn(move || {
-            let _ = events_tx.send(match record(&pipeline, &gate, commands_rx, &events_tx) {
+            let result = record(&pipeline, &gate, &path, commands_rx, &events_tx);
+            let _ = events_tx.send(match result {
                 Ok(()) => Event::Finished,
                 Err(message) => Event::Failed(message),
             });
@@ -492,7 +586,7 @@ mod tests {
         // added because the camera's listed audio track never sends.
         add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
         let added = Instant::now();
-        let (commands, events, worker) = spawn_worker(pipeline.clone(), Arc::clone(&gate));
+        let (commands, events, worker) = spawn_worker(pipeline.clone(), Arc::clone(&gate), &path);
         assert_eq!(
             events.recv_timeout(Duration::from_secs(10)),
             Ok(Event::Started)
@@ -525,7 +619,7 @@ mod tests {
         let path = dir.path().join("clip.mkv");
         let (pipeline, gate) = test_pipeline(&path, Duration::from_secs(3600));
         add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
-        let (commands, events, worker) = spawn_worker(pipeline, gate);
+        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
         thread::sleep(Duration::from_millis(500));
         commands.send(Command::Stop).unwrap();
         let stopped = Instant::now();
@@ -553,7 +647,7 @@ mod tests {
         let path = dir.path().join("missing").join("clip.mkv");
         let (pipeline, gate) = test_pipeline(&path, TRACK_SETTLE);
         add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
-        let (_commands, events, worker) = spawn_worker(pipeline.clone(), gate);
+        let (_commands, events, worker) = spawn_worker(pipeline.clone(), gate, &path);
         let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
         worker.join().unwrap();
         let Event::Failed(message) = event else {
@@ -564,6 +658,92 @@ mod tests {
             "the failure did not quote the file sink's error: {message}"
         );
         assert_eq!(pipeline.current_state(), gst::State::Null);
+    }
+
+    /// Whether a Matroska file holds the seek index matroskamux writes when
+    /// it is finalized.
+    fn has_seek_index(path: &Path) -> bool {
+        const CUES: [u8; 4] = [0x1C, 0x53, 0xBB, 0x6B];
+        std::fs::read(path)
+            .unwrap()
+            .windows(CUES.len())
+            .any(|window| window == CUES)
+    }
+
+    #[test]
+    fn camera_error_mid_recording_keeps_a_finalized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, Duration::from_millis(200));
+        let camera = add_track(&pipeline, &gate, LIVE_H264_CAMERA, H264_BRANCH);
+        let (_commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Started)
+        );
+        thread::sleep(Duration::from_secs(1));
+        // Like rtspsrc losing its connection: an error from the camera side
+        // that never passes end-of-stream on to the muxer.
+        gst::element_error!(
+            camera,
+            gst::ResourceError::Read,
+            ("Could not read from the camera.")
+        );
+        gst::element_error!(
+            camera,
+            gst::StreamError::Failed,
+            ("Internal data stream error.")
+        );
+        let started = Instant::now();
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        let Event::Failed(message) = event else {
+            panic!("expected a failure, got {event:?}");
+        };
+        assert!(
+            message.contains("Could not read from the camera.") && message.contains("saved"),
+            "{message}"
+        );
+        assert!(
+            started.elapsed() < EOS_FALLBACK,
+            "the muxer was not finished as soon as the camera failed"
+        );
+        assert!(has_seek_index(&path), "the recording was not finalized");
+        assert_eq!(played_tracks(&path), ["video_0"]);
+    }
+
+    #[test]
+    fn camera_error_before_any_media_removes_the_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, TRACK_SETTLE);
+        let bus = pipeline.bus().unwrap();
+        let (_commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "the file sink never opened");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Like rtspsrc failing to reach the camera.
+        let camera = gst::ElementFactory::make("fakesrc").build().unwrap();
+        bus.post(
+            gst::message::Error::builder(
+                gst::ResourceError::OpenRead,
+                "Could not open the camera stream.",
+            )
+            .src(&camera)
+            .build(),
+        )
+        .unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Failed(
+                "Recording failed: Could not open the camera stream.".into()
+            ))
+        );
+        worker.join().unwrap();
+        assert!(!path.exists(), "the empty recording was left behind");
+        assert_eq!(validate_destination(&path), Ok(()));
     }
 
     #[test]
