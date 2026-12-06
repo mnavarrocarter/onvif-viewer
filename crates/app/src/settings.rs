@@ -331,7 +331,14 @@ pub fn open(
             ui.load_information(&info_source);
         }
     });
-    if source.needs_credentials {
+    if source.invalid_address {
+        ui.status.add_css_class("error");
+        ui.status.set_text(
+            "The saved address for this camera is not valid. Correct it and save, or remove the camera.",
+        );
+        ui.info_status
+            .set_text("Correct the camera address to load device information.");
+    } else if source.needs_credentials {
         ui.status.add_css_class("error");
         ui.status.set_text(
             "The saved password for this camera is missing from GNOME Keyring. Enter it and save, or remove the camera.",

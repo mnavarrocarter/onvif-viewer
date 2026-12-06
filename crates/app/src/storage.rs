@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -24,6 +25,10 @@ pub struct Source {
     /// Updating such a source keeps its secret missing until new credentials
     /// are saved with this flag cleared.
     pub needs_credentials: bool,
+    /// The saved address fails validation, for example because an older
+    /// version stored it. The source still loads so it can be corrected or
+    /// removed; saving it fails until the address is valid.
+    pub invalid_address: bool,
 }
 
 impl Source {
@@ -171,7 +176,7 @@ impl PersistentStore {
     }
 
     fn open_at(dir: &Path, secrets: Box<dyn Secrets>) -> Result<Self, StorageError> {
-        fs::create_dir_all(dir).map_err(|_| database_error())?;
+        Self::create_private_dir(dir)?;
         let lock_path = dir.join("library.lock");
         let lock = Self::lock(&lock_path)?;
         let db = Connection::open(dir.join("library.sqlite3")).map_err(|_| database_error())?;
@@ -210,9 +215,28 @@ impl PersistentStore {
             secrets,
             known: RefCell::default(),
         };
-        store.cleanup()?;
+        store.cleanup();
         drop(lock);
         Ok(store)
+    }
+
+    // Camera addresses, usernames and serial numbers are private to the user.
+    // Missing folders are created with mode 0700, as the XDG base directory
+    // spec asks, and a library folder made by an older version is tightened.
+    // Tightening is best-effort: a file system without Unix permissions must
+    // not stop the library from loading.
+    fn create_private_dir(dir: &Path) -> Result<(), StorageError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| database_error())?;
+        if let Ok(metadata) = fs::metadata(dir)
+            && metadata.permissions().mode() & 0o077 != 0
+        {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
     }
 
     // Every process uses the same advisory lock, including readers, so a secret
@@ -229,25 +253,41 @@ impl PersistentStore {
         Ok(file)
     }
 
-    fn cleanup(&self) -> Result<(), StorageError> {
+    fn queued_secrets(&self) -> Result<Vec<String>, StorageError> {
         let mut statement = self
             .db
             .prepare("SELECT secret_key FROM secret_cleanup")
             .map_err(|_| database_error())?;
-        let keys = statement
+        statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|_| database_error())?
             .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| database_error())
+    }
+
+    // Deletes one queued secret, then its queue entry.
+    fn retire(&self, key: &str) -> Result<(), StorageError> {
+        self.known.borrow_mut().remove(key);
+        self.secrets.delete(key)?;
+        self.db
+            .execute("DELETE FROM secret_cleanup WHERE secret_key = ?1", [key])
             .map_err(|_| database_error())?;
-        drop(statement);
-        for key in keys {
-            self.known.borrow_mut().remove(&key);
-            self.secrets.delete(&key)?;
-            self.db
-                .execute("DELETE FROM secret_cleanup WHERE secret_key = ?1", [&key])
-                .map_err(|_| database_error())?;
-        }
         Ok(())
+    }
+
+    // Queued secrets are never read again, so deleting them is best-effort: a
+    // locked keyring must not stop the library from loading or saving. Keys that cannot
+    // be deleted stay queued and are retried later. Cleanup stops at the first
+    // failure so a locked keyring is asked only once.
+    fn cleanup(&self) {
+        let Ok(keys) = self.queued_secrets() else {
+            return;
+        };
+        for key in keys {
+            if self.retire(&key).is_err() {
+                break;
+            }
+        }
     }
 
     fn validate_address(address: &str) -> Result<(), StorageError> {
@@ -279,7 +319,7 @@ impl PersistentStore {
     fn save(&mut self, source: Source, update: bool) -> Result<(), StorageError> {
         Self::validate_address(&source.address)?;
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup()?;
+        self.cleanup();
         let id = source.id.to_string();
         let old_key: Option<String> = self
             .db
@@ -364,17 +404,22 @@ impl PersistentStore {
         }
         tx.execute("DELETE FROM secret_cleanup WHERE secret_key=?1", [&key])
             .map_err(|_| database_error())?;
-        if let Some(old_key) = old_key.filter(|_| keep_key.is_none()) {
+        let retired = old_key.filter(|_| keep_key.is_none());
+        if let Some(old_key) = &retired {
             tx.execute(
                 "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
-                [&old_key],
+                [old_key],
             )
             .map_err(|_| database_error())?;
         }
         tx.commit().map_err(|_| database_error())?;
-        self.cleanup().map_err(|_| error(
-            "Camera was saved, but an old password could not be removed. Unlock GNOME Keyring and reopen the library"
-        ))?;
+        // Only the secret this save replaced is reported. Older queued secrets
+        // were retried quietly above, so they never fail an unrelated change.
+        if let Some(old_key) = retired {
+            self.retire(&old_key).map_err(|_| error(
+                "Camera was saved, but an old password could not be removed. Unlock GNOME Keyring and reopen the library"
+            ))?;
+        }
         Ok(())
     }
 }
@@ -382,7 +427,7 @@ impl PersistentStore {
 impl SourceStore for PersistentStore {
     fn list(&self) -> Result<Vec<Source>, StorageError> {
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup()?;
+        self.cleanup();
         let mut statement = self.db.prepare(
             "SELECT id, name, address, username, model, serial, selected_profile, secret_key FROM sources"
         ).map_err(|_| database_error())?;
@@ -405,14 +450,14 @@ impl SourceStore for PersistentStore {
         for row in rows {
             let (id, name, address, username, model, serial, selected_profile, key) =
                 row.map_err(|_| database_error())?;
-            Self::validate_address(&address)?;
-            // A missing secret affects only this camera; an unreachable keyring
+            // An invalid address or a missing secret affects only this camera; an unreachable keyring
             // still fails the whole load so a retry can recover every password.
             let password = self.secrets.get(&key)?;
             if let Some(password) = &password {
                 known.insert(key, password.clone());
             }
             let needs_credentials = password.is_none();
+            let invalid_address = Self::validate_address(&address).is_err();
             let password = password.unwrap_or_default();
             let mut profiles = self.db.prepare(
                 "SELECT token, name, width, height, codec, audio_codec FROM profiles WHERE source_id=?1 ORDER BY position"
@@ -442,6 +487,7 @@ impl SourceStore for PersistentStore {
                 profiles,
                 selected_profile,
                 needs_credentials,
+                invalid_address,
             });
         }
         sources.sort_by_key(|source| source.id);
@@ -459,7 +505,7 @@ impl SourceStore for PersistentStore {
 
     fn remove(&mut self, id: u64) -> Result<(), StorageError> {
         let _lock = Self::lock(&self.lock_path)?;
-        self.cleanup()?;
+        self.cleanup();
         let tx = self.db.transaction().map_err(|_| database_error())?;
         let id = id.to_string();
         let key: Option<String> = tx
@@ -468,19 +514,18 @@ impl SourceStore for PersistentStore {
             })
             .optional()
             .map_err(|_| database_error())?;
-        if let Some(key) = key {
-            tx.execute(
-                "INSERT INTO secret_cleanup (secret_key) VALUES (?1)",
-                [&key],
-            )
-            .map_err(|_| database_error())?;
+        if let Some(key) = &key {
+            tx.execute("INSERT INTO secret_cleanup (secret_key) VALUES (?1)", [key])
+                .map_err(|_| database_error())?;
             tx.execute("DELETE FROM sources WHERE id=?1", [&id])
                 .map_err(|_| database_error())?;
         }
         tx.commit().map_err(|_| database_error())?;
-        self.cleanup().map_err(|_| error(
-            "Camera was removed, but its password could not be removed. Unlock GNOME Keyring and reopen the library"
-        ))?;
+        if let Some(key) = key {
+            self.retire(&key).map_err(|_| error(
+                "Camera was removed, but its password could not be removed. Unlock GNOME Keyring and reopen the library"
+            ))?;
+        }
         Ok(())
     }
 }
@@ -662,7 +707,12 @@ mod tests {
         assert!(message.contains("was saved"));
         assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
         drop(store);
-        assert!(PersistentStore::open_at(dir.path(), Box::new(secrets.clone())).is_err());
+        // The keyring still refuses the deletion: the library opens and loads,
+        // and the old secret stays queued.
+        let store = persistent(dir.path(), &secrets);
+        assert_eq!(store.list().unwrap()[0].password, "new");
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
+        drop(store);
         secrets.0.lock().unwrap().fail_delete = false;
         let mut store = persistent(dir.path(), &secrets);
         assert_eq!(store.list().unwrap()[0].password, "new");
@@ -675,6 +725,79 @@ mod tests {
         let store = persistent(dir.path(), &secrets);
         assert!(store.list().unwrap().is_empty());
         assert!(secrets.0.lock().unwrap().values.is_empty());
+    }
+
+    #[test]
+    fn pending_cleanup_does_not_block_opening_or_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        store.insert(source(1, "user", "kept")).unwrap();
+        store.insert(source(2, "user", "removed")).unwrap();
+        secrets.0.lock().unwrap().fail_delete = true;
+        assert!(store.remove(2).is_err());
+        let queued = store.queued_secrets().unwrap();
+        assert_eq!(queued.len(), 1);
+        drop(store);
+
+        // Each open and list retries the deletion; a failure leaves it queued.
+        let store = persistent(dir.path(), &secrets);
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(cameras[0].password, "kept");
+        assert_eq!(store.queued_secrets().unwrap(), queued);
+        assert!(secrets.0.lock().unwrap().values.contains_key(&queued[0]));
+
+        secrets.0.lock().unwrap().fail_delete = false;
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(store.queued_secrets().unwrap().is_empty());
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 1);
+    }
+
+    #[test]
+    fn pending_cleanup_does_not_block_saving_while_the_keyring_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        store.insert(source(1, "user", "password")).unwrap();
+        store.insert(source(2, "user", "other")).unwrap();
+        let lock = |locked: bool| {
+            let mut state = secrets.0.lock().unwrap();
+            state.fail_get = locked;
+            state.fail_set_after_write = locked;
+            state.fail_delete = locked;
+        };
+
+        // Removing a camera while the keyring is locked commits, reports the
+        // password left behind, and queues it.
+        lock(true);
+        let message = store.remove(2).err().unwrap().to_string();
+        assert!(message.contains("was removed"));
+        assert_eq!(store.queued_secrets().unwrap().len(), 1);
+
+        // A metadata-only change still saves while that secret is queued.
+        let mut camera = source(1, "user", "password");
+        camera.name = "Renamed".into();
+        store.update(camera.clone()).unwrap();
+        assert_eq!(store.queued_secrets().unwrap().len(), 1);
+
+        // A password change needs the keyring, but fails on that, not on the queue.
+        camera.password = "changed".into();
+        let message = store.update(camera.clone()).err().unwrap().to_string();
+        assert!(message.contains("Unlock GNOME Keyring"));
+        assert!(!message.contains("was saved"));
+
+        // Once the keyring unlocks, the next save deletes every queued secret.
+        lock(false);
+        store.update(camera).unwrap();
+        assert!(store.queued_secrets().unwrap().is_empty());
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(cameras[0].name, "Renamed");
+        assert_eq!(cameras[0].password, "changed");
+        let values = &secrets.0.lock().unwrap().values;
+        assert_eq!(values.len(), 1);
+        assert_eq!(values.values().next().unwrap(), "changed");
     }
 
     #[test]
@@ -760,6 +883,27 @@ mod tests {
         assert!(!message.contains("private-value"));
     }
 
+    #[test]
+    fn library_folder_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+
+        let dir = root.path().join("data/onvif-viewer");
+        drop(persistent(&dir, &secrets));
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&root.path().join("data")), 0o700);
+
+        // A folder created with default permissions by an older version is tightened.
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(persistent(&old, &secrets));
+        assert_eq!(mode(&old), 0o700);
+    }
+
     fn secret_key(store: &PersistentStore, id: u64) -> String {
         store
             .db
@@ -822,6 +966,61 @@ mod tests {
         let lost = secret_key(&store, 3);
         secrets.0.lock().unwrap().values.remove(&lost);
         assert!(store.list().unwrap()[2].needs_credentials);
+        store.remove(3).unwrap();
+        let ids: Vec<_> = store.list().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(secrets.0.lock().unwrap().values.len(), 2);
+    }
+
+    #[test]
+    fn invalid_stored_address_marks_only_that_source_and_can_be_fixed_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = FakeSecrets::default();
+        let mut store = persistent(dir.path(), &secrets);
+        for id in 1..=3 {
+            store
+                .insert(source(id, "user", &format!("password-{id}")))
+                .unwrap();
+        }
+        // An address that current validation rejects, as an older version could store.
+        let invalid = "http://user:password@camera-2/";
+        let set_address = |store: &PersistentStore, id: u64, address: &str| {
+            store
+                .db
+                .execute(
+                    "UPDATE sources SET address=?2 WHERE id=?1",
+                    [id.to_string(), address.into()],
+                )
+                .unwrap();
+        };
+        set_address(&store, 2, invalid);
+        set_address(&store, 3, "");
+        drop(store);
+
+        let mut store = persistent(dir.path(), &secrets);
+        let cameras = store.list().unwrap();
+        assert_eq!(cameras.len(), 3);
+        for camera in &cameras {
+            assert_eq!(camera.invalid_address, camera.id != 1);
+            assert!(!camera.needs_credentials);
+            assert_eq!(camera.password, format!("password-{}", camera.id));
+        }
+        assert_eq!(cameras[1].address, invalid);
+
+        // Saving keeps rejecting the address until it is corrected.
+        let mut camera = cameras[1].clone();
+        camera.selected_profile = Some("profile".into());
+        let message = store.update(camera.clone()).err().unwrap().to_string();
+        assert!(message.contains("Remove credentials"));
+        assert!(!message.contains("password@"));
+        camera.address = "http://camera-2/".into();
+        store.update(camera).unwrap();
+        let camera = store.list().unwrap().remove(1);
+        assert!(!camera.invalid_address);
+        assert_eq!(camera.address, "http://camera-2/");
+        assert_eq!(camera.selected_profile.as_deref(), Some("profile"));
+
+        // A source with an invalid address can be removed.
         store.remove(3).unwrap();
         let ids: Vec<_> = store.list().unwrap().iter().map(|c| c.id).collect();
         assert_eq!(ids, [1, 2]);
@@ -893,6 +1092,7 @@ mod tests {
             profiles: Vec::new(),
             selected_profile: None,
             needs_credentials: false,
+            invalid_address: false,
         }
     }
 

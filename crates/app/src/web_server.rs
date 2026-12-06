@@ -456,6 +456,7 @@ mod tests {
             }],
             selected_profile: None,
             needs_credentials: false,
+            invalid_address: false,
         };
         let mut changed = source.clone();
         changed.selected_profile = Some("profile".into());
@@ -487,6 +488,7 @@ mod tests {
             }],
             selected_profile: None,
             needs_credentials: false,
+            invalid_address: false,
         };
         let viewer = Viewer {
             source: source.clone(),

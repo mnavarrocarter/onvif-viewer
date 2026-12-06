@@ -162,6 +162,7 @@ fn same_source(a: &Source, b: &Source) -> bool {
         && a.username == b.username
         && a.password == b.password
         && a.needs_credentials == b.needs_credentials
+        && a.invalid_address == b.invalid_address
         && a.model == b.model
         && a.serial == b.serial
         && a.selected_profile == b.selected_profile
@@ -523,7 +524,13 @@ impl Library {
 
     fn update_tile(self: &Rc<Self>, tile: &Rc<Tile>, source: &Source) {
         tile.widget.set_ratio(source_ratio(source));
-        if source.needs_credentials {
+        if source.invalid_address {
+            tile.title
+                .set_text(&format!("{} — Invalid address", source.name));
+            tile.title.set_tooltip_text(Some(
+                "The saved camera address is not valid. Open Camera Settings to correct it or remove the camera.",
+            ));
+        } else if source.needs_credentials {
             tile.title
                 .set_text(&format!("{} — Password needed", source.name));
             tile.title.set_tooltip_text(Some(
@@ -832,7 +839,10 @@ impl Library {
                 "This camera is no longer in the library. Close settings and check the library.",
             );
         }
-        let saved = source.clone();
+        let mut saved = source.clone();
+        // The store validates the address before saving, so a saved source has
+        // a valid one.
+        saved.invalid_address = false;
         self.mutate(
             move |tx| StoreRequest::Update(source, tx),
             move |library| {
@@ -1065,6 +1075,7 @@ fn add_camera(library: &Rc<Library>) {
                         selected_profile: Source::default_profile(&profiles),
                         profiles: profiles.clone(),
                         needs_credentials: false,
+                        invalid_address: false,
                     };
                     let exists = library.sources.borrow().iter().any(|item| item.id == id);
                     let result = if exists {
