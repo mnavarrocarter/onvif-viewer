@@ -1,11 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::mpsc;
-use std::time::Duration;
 
 use adw::prelude::*;
 use adw::{glib, gtk};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::storage::Source;
 
@@ -21,6 +19,9 @@ struct Settings {
     spinner: gtk::Spinner,
     cancel: RefCell<Option<watch::Sender<bool>>>,
     info_cancel: RefCell<Option<watch::Sender<bool>>>,
+    /// Changes with each load of the device information, so the answer of
+    /// one that was replaced is ignored.
+    info_generation: Cell<u64>,
     info_status: gtk::Label,
     info_spinner: gtk::Spinner,
     info_retry: gtk::Button,
@@ -45,7 +46,7 @@ impl Settings {
         let username = source.username.clone();
         let password = source.password.clone();
         let (cancel, mut cancel_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         if std::thread::Builder::new()
             .name("onvif-device-info".into())
             .spawn(move || {
@@ -79,21 +80,18 @@ impl Settings {
             return;
         }
         *self.info_cancel.borrow_mut() = Some(cancel);
+        let generation = self.info_generation.get().wrapping_add(1);
+        self.info_generation.set(generation);
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(100), move || {
+        glib::spawn_future_local(async move {
+            let result = rx.await;
             let Some(ui) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
+                return;
             };
-            if ui.closed.get() {
-                return glib::ControlFlow::Break;
+            if ui.closed.get() || ui.info_generation.get() != generation {
+                return;
             }
-            let result = match rx.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Camera connection ended unexpectedly. Try again.")
-                }
-                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            };
+            let result = result.unwrap_or(Err("Camera connection ended unexpectedly. Try again."));
             ui.info_cancel.borrow_mut().take();
             ui.info_spinner.stop();
             ui.info_retry.set_sensitive(true);
@@ -120,7 +118,6 @@ impl Settings {
                     ui.info_status.set_text(error);
                 }
             }
-            glib::ControlFlow::Break
         });
     }
 
@@ -147,13 +144,13 @@ impl Settings {
         self.status.set_text(message);
     }
 
-    fn finish_operation(self: &Rc<Self>, rx: mpsc::Receiver<Result<(), String>>) {
+    fn finish_operation(self: &Rc<Self>, rx: crate::library_store::Answer<()>) {
         self.cancel.borrow_mut().take();
         self.set_busy(true);
         self.status.remove_css_class("error");
         self.status.set_text("Saving camera library…");
         let weak = Rc::downgrade(self);
-        crate::await_store(rx, move |result| {
+        crate::library_store::await_store(rx, move |result| {
             let Some(ui) = weak.upgrade() else { return };
             if ui.closed.get() {
                 return;
@@ -214,8 +211,8 @@ pub(crate) fn connection_error(error: &onvif::Error) -> &'static str {
 pub fn open(
     parent: &adw::ApplicationWindow,
     source: Source,
-    on_save: impl Fn(Source) -> mpsc::Receiver<Result<(), String>> + 'static,
-    on_remove: impl Fn(u64) -> mpsc::Receiver<Result<(), String>> + 'static,
+    on_save: impl Fn(Source) -> crate::library_store::Answer<()> + 'static,
+    on_remove: impl Fn(u64) -> crate::library_store::Answer<()> + 'static,
 ) {
     let name = adw::EntryRow::builder().title("Name").build();
     name.set_text(&source.name);
@@ -324,6 +321,7 @@ pub fn open(
         info_spinner,
         info_retry,
         info_rows,
+        info_generation: Cell::new(0),
         closed: Cell::new(false),
     });
 
@@ -403,7 +401,7 @@ pub fn open(
         let worker_username = updated.username.clone();
         let worker_password = updated.password.clone();
         let (cancel, mut cancel_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = oneshot::channel();
         if std::thread::Builder::new().name("onvif-settings".into()).spawn(move || {
             let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => {
@@ -430,46 +428,34 @@ pub fn open(
         ui.set_busy(true);
         let weak = Rc::downgrade(&ui);
         let on_save = Rc::clone(&on_save);
-        let mut updated = Some(updated);
-        glib::timeout_add_local(Duration::from_millis(100), move || {
-            let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if ui.closed.get() { return glib::ControlFlow::Break; }
-            match rx.try_recv() {
+        glib::spawn_future_local(async move {
+            let result = rx.await;
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.closed.get() {
+                return;
+            }
+            match result {
                 Ok(Ok((model, serial, profiles))) => {
-                    let Some(mut updated) = updated.take() else { return glib::ControlFlow::Break };
+                    let mut updated = updated;
                     updated.model = model;
                     updated.serial = serial;
-                    updated.selected_profile = updated.selected_profile.as_ref()
-                        .filter(|token| profiles.iter().any(|profile| &profile.token == *token))
-                        .cloned()
-                        .or_else(|| profiles.iter()
-                            .find(|profile| profile.codec.is_some() || profile.width.is_some() || profile.height.is_some())
-                            .or_else(|| profiles.first())
-                            .map(|profile| profile.token.clone()));
+                    updated.selected_profile = crate::stream::window_profile(
+                        &profiles,
+                        updated.selected_profile.as_deref(),
+                    )
+                    .map(|profile| profile.token.clone());
                     updated.profiles = profiles;
                     ui.finish_operation(on_save(updated));
-                    glib::ControlFlow::Break
                 }
-                Ok(Err(error)) => {
-                    ui.show_error(error);
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    ui.show_error("Camera connection ended unexpectedly. Try again.");
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Ok(Err(error)) => ui.show_error(error),
+                Err(_) => ui.show_error("Camera connection ended unexpectedly. Try again."),
             }
         });
     });
-    // Keep the state alive until the window is destroyed without creating a reference cycle.
-    let keep_alive = Rc::clone(&ui);
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        if keep_alive.closed.get() {
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
-        }
+    // The window owns the dialog until it is destroyed.
+    let keep_alive = RefCell::new(Some(Rc::clone(&ui)));
+    ui.window.connect_destroy(move |_| {
+        keep_alive.take();
     });
     ui.window.present();
 }

@@ -8,11 +8,11 @@ A native Linux desktop application for viewing ONVIF cameras with GTK4, libadwai
 
 ## Requirements
 
-Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, and GStreamer development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
+Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, GStreamer, SQLite and D-Bus (`libdbus-1`) development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
 
 ## Continuous integration
 
-Pull requests run independent checks for formatting, Clippy and workspace tests. They also check that the title and every commit header are Conventional Commit headers of at most 72 characters (for example, `fix: handle stream disconnects`); merge commits are skipped. New commits and edits to a pull request rerun these checks. Pushes to `main` run the Rust checks. Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
+Pull requests run independent checks for formatting, Clippy and workspace tests. They also check that the title and every commit header are Conventional Commit headers of at most 72 characters (for example, `fix: handle stream disconnects`); merge commits are skipped. New commits and edits to a pull request rerun these checks. Pushes to `main` run the Rust checks. Clippy also checks the app without the optional LAN viewer (`--no-default-features`). Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
 
 To run the Rust checks locally:
 
@@ -32,7 +32,7 @@ The release workflow then builds the application on GitHub-hosted Ubuntu 24.04 r
 - `onvif-viewer-<tag>-aarch64-unknown-linux-gnu.tar.gz`
 - a `.sha256` checksum file for each archive
 
-Each archive holds the `onvif-viewer` binary and this README. The binary links dynamically to the system's GTK4, libadwaita, GStreamer, SQLite and glibc. It needs a distribution at least as new as Ubuntu 24.04 (glibc 2.39), with the runtime libraries and GStreamer plugins listed under [Requirements](#requirements) and a Secret Service keyring. To rebuild the binaries of an existing release, run the **Release** workflow manually with its tag.
+Each archive holds the `onvif-viewer` binary and this README. The binary links dynamically to the system's GTK4, libadwaita, GStreamer, SQLite, libdbus and glibc. It needs a distribution at least as new as Ubuntu 24.04 (glibc 2.39), with the runtime libraries and GStreamer plugins listed under [Requirements](#requirements) and a Secret Service keyring. To rebuild the binaries of an existing release, run the **Release** workflow manually with its tag.
 
 Release pull requests opened with the default `GITHUB_TOKEN` don't trigger other workflows, so their checks don't run. To have them run, add a `RELEASE_PLEASE_TOKEN` repository secret: a fine-grained personal access token or GitHub App token with contents and pull-requests write access. Without that secret, the repository's Actions settings must allow GitHub Actions to create pull requests.
 
@@ -54,7 +54,7 @@ Use the camera icon on a playing tile or feed window to save the current decoded
 
 Use the record icon to choose a local `.mkv` destination and record that surface's stream profile: the lowest-resolution profile for a grid tile, or the selected profile for a feed window. The icon changes to a stop button while recording; its tooltip reports when recording starts or the file is being saved. A grid recording continues when its preview is stopped or opened in a feed window. The save location is chosen for each clip and is never stored with the camera configuration.
 
-Recordings are remuxed rather than decoded and re-encoded, preserving compressed H.264/H.265 video and AAC, Opus, PCMA, or PCMU audio when the camera provides them. Other codecs are not currently recorded. Clips begin at the next usable stream data/keyframe and have no pre-event buffer; recording camera-side events and background/pre-event capture are intentionally outside this feature. Closing a feed requests a clean stop and lets the independent recorder finalize its file; do not force-quit the application while **Saving recording…** is displayed.
+Recordings are remuxed rather than decoded and re-encoded, preserving compressed H.264/H.265 video and AAC, Opus, PCMA, or PCMU audio when the camera provides them. Other codecs are not currently recorded. Clips begin at the next usable stream data/keyframe and have no pre-event buffer; recording camera-side events and background/pre-event capture are intentionally outside this feature. Closing a feed requests a clean stop and lets the independent recorder finalize its file; do not force-quit the application while **Saving Recording…** is displayed.
 
 The main-window grid chooses its columns using both available width and height to make camera tiles as large as practical; it scrolls when the cameras cannot all fit at a usable size. Tiles use the lowest-resolution profile's aspect ratio when its dimensions are known, and video remains undistorted. Newly opened feed windows use the selected profile's aspect ratio when its dimensions are known. On Wayland, the compositor controls interactive window resizing, so the window itself cannot be locked to a ratio; video is letterboxed when necessary.
 
@@ -67,6 +67,8 @@ The camera library and selected profiles are stored in `${XDG_DATA_HOME:-~/.loca
 Camera credentials are used for ONVIF authentication and RTSP playback. Use HTTPS for the ONVIF service when available; ONVIF password digests do not encrypt camera traffic. Device service addresses must not contain credentials, query parameters, or fragments.
 
 ## Optional LAN web viewer
+
+The LAN viewer is built by default, behind the `lan-viewer` Cargo feature. Build with `cargo build --no-default-features` for the desktop viewer alone: it leaves out the HTTP server, the WebRTC pipeline and their dependencies, and the menu entry.
 
 The main menu's **LAN Web Viewer** settings enable the optional listener, choose its listen address and port, and set a Basic Authentication username and a password of at least 8 characters. It is disabled by default. The listen address defaults to `0.0.0.0` (all IPv4 interfaces); `::` usually accepts both IPv4 and IPv6, and `127.0.0.1` only browsers on this computer. The enabled state and settings persist across restarts; the password is stored in Secret Service. The application must remain running, and startup or bind failures are reported in the application. Settings are saved before they are applied: if they cannot be applied, for example because the port is in use, the viewer keeps running with its previous settings, and the saved ones take effect the next time the application starts unless you correct them. The dialog shows the address selected by the machine's default route, which may not be the interface reachable by your clients.
 

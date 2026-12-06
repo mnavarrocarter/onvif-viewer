@@ -5,12 +5,15 @@ use crate::{
     web_server,
 };
 use std::sync::{Arc, RwLock, mpsc};
+use tokio::sync::oneshot;
 
-type Reply = mpsc::Sender<Result<(), String>>;
+type Reply = oneshot::Sender<Result<(), String>>;
+/// The answer to a command, awaited on the main loop.
+pub type Answer = oneshot::Receiver<Result<(), String>>;
 enum Command {
     Apply(Config, Reply),
     /// The sender is dropped once the server has stopped.
-    Shutdown(mpsc::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
 }
 #[derive(Clone)]
 pub struct Controller {
@@ -18,13 +21,15 @@ pub struct Controller {
     pub sources: Arc<RwLock<Vec<Source>>>,
 }
 impl Controller {
-    pub fn start() -> (Self, mpsc::Receiver<Result<(), String>>) {
+    /// Starts the controller, which starts the server if it is enabled. The
+    /// answer reports whether it could; it is dropped without one if the
+    /// controller's thread could not start.
+    pub fn start() -> (Self, Answer) {
         let (commands, rx) = mpsc::channel();
-        let (startup, result) = mpsc::channel();
+        let (startup, result) = oneshot::channel();
         let sources = Arc::new(RwLock::new(Vec::new()));
         let shared = sources.clone();
-        let startup_failure = startup.clone();
-        if std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("lan-controller".into())
             .spawn(move || {
                 let mut running = None;
@@ -44,15 +49,11 @@ impl Controller {
                         }
                     }
                 }
-            })
-            .is_err()
-        {
-            let _ = startup_failure.send(Err("Could not start LAN configuration worker.".into()));
-        }
+            });
         (Self { commands, sources }, result)
     }
-    pub fn apply(&self, config: Config) -> mpsc::Receiver<Result<(), String>> {
-        let (tx, rx) = mpsc::channel();
+    pub fn apply(&self, config: Config) -> Answer {
+        let (tx, rx) = oneshot::channel();
         if let Err(error) = self.commands.send(Command::Apply(config, tx))
             && let Command::Apply(_, reply) = error.0
         {
@@ -60,10 +61,10 @@ impl Controller {
         }
         rx
     }
-    /// Stops the server. The returned receiver disconnects once it has stopped, after
+    /// Stops the server. The returned receiver is closed once it has stopped, after
     /// stopping every pan/tilt movement it started.
-    pub fn shutdown(&self) -> mpsc::Receiver<()> {
-        let (done, stopped) = mpsc::channel();
+    pub fn shutdown(&self) -> oneshot::Receiver<()> {
+        let (done, stopped) = oneshot::channel();
         let _ = self.commands.send(Command::Shutdown(done));
         stopped
     }
