@@ -153,7 +153,7 @@ impl Settings {
         self.status.remove_css_class("error");
         self.status.set_text("Saving camera library…");
         let weak = Rc::downgrade(self);
-        crate::await_store(rx, move |result| {
+        crate::library_store::await_store(rx, move |result| {
             let Some(ui) = weak.upgrade() else { return };
             if ui.closed.get() {
                 return;
