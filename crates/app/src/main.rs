@@ -5,6 +5,7 @@ mod ptz;
 mod ptz_lease;
 mod settings;
 mod storage;
+mod timer;
 mod web_config;
 mod web_controller;
 mod web_ptz;
@@ -188,6 +189,8 @@ struct Tile {
     play: gtk::Button,
     open_feeds: Cell<usize>,
     resume: Cell<bool>,
+    /// Refreshes the play button while the tile plays.
+    play_refresh: timer::SingleTimer,
 }
 
 impl Tile {
@@ -204,17 +207,18 @@ impl Tile {
 
     fn watch_playback(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(tile) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            tile.update_play_button();
-            if tile.playback.is_playing() {
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
+        self.play_refresh
+            .start(Duration::from_millis(250), move || {
+                let Some(tile) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                tile.update_play_button();
+                if tile.playback.is_playing() {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
+            });
     }
 }
 
@@ -459,6 +463,7 @@ impl Library {
             play: play.clone(),
             open_feeds: Cell::new(0),
             resume: Cell::new(false),
+            play_refresh: timer::SingleTimer::default(),
         });
 
         let weak_tile = Rc::downgrade(&tile);
