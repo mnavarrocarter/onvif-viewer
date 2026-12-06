@@ -1749,15 +1749,16 @@ mod tests {
                         "expected {} in {headers}",
                         exchange.operation
                     );
-                    write!(
+                    // A client that rejects the reply part-way closes the
+                    // connection, so writing the rest may fail.
+                    let _ = write!(
                         stream,
                         "HTTP/1.1 {}\r\nContent-Type: application/soap+xml\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         exchange.status,
                         exchange.headers,
                         exchange.body.len(),
                         exchange.body
-                    )
-                    .unwrap();
+                    );
                     Received { headers, body }
                 })
                 .collect()
@@ -2196,5 +2197,177 @@ mod tests {
         nonces.sort();
         nonces.dedup();
         assert_eq!(nonces.len(), count);
+    }
+
+    #[tokio::test]
+    async fn faults_sent_with_http_200_are_errors() {
+        // Some cameras send faults with a success status.
+        let denied = fault(
+            "<s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized</s:Value></s:Subcode>",
+        );
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", denied),
+        ]);
+        let error = device_information(&address, "user", "password")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Authentication);
+        assert!(!error.to_string().contains("secret"));
+        server.join().unwrap();
+
+        let missing = fault(
+            "<s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:InvalidArgVal</s:Value><s:Subcode><s:Value>ter:NoProfile</s:Value></s:Subcode></s:Subcode>",
+        );
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            reply(
+                "GetServices",
+                soap(&format!(
+                    "<d:GetServicesResponse><d:Service><d:Namespace>{MEDIA}</d:Namespace><d:XAddr>/media</d:XAddr></d:Service></d:GetServicesResponse>"
+                )),
+            ),
+            reply(
+                "GetProfiles",
+                soap(
+                    "<m:GetProfilesResponse><m:Profiles token='main'><t:Name>Main</t:Name></m:Profiles></m:GetProfilesResponse>",
+                ),
+            ),
+            reply("GetStreamUri", missing),
+        ]);
+        let camera = connect(&address, "user", "password").await.unwrap();
+        let error = camera.stream_uri("main").await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "Camera no longer has the requested profile or configuration"
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_are_limited_in_size() {
+        // Trailing whitespace keeps the reply valid XML at any size.
+        let padded = |size: usize| {
+            let mut body = soap(INFORMATION);
+            body.push_str(&" ".repeat(size - body.len()));
+            body
+        };
+        let limit = MAX_RESPONSE as usize;
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", padded(limit)),
+        ]);
+        let info = device_information(&address, "user", "password")
+            .await
+            .unwrap();
+        assert_eq!(info.model, "Model");
+        server.join().unwrap();
+
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", padded(limit + 1)),
+        ]);
+        let error = device_information(&address, "user", "password")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Camera response is too large");
+        assert!(!error.is_network());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn media2_cameras_are_asked_for_a_media2_stream_uri() {
+        let media2 = |body: &str| {
+            format!(
+                "<s:Envelope xmlns:s='{SOAP}' xmlns:m2='{MEDIA2}' xmlns:t='http://www.onvif.org/ver10/schema'><s:Body>{body}</s:Body></s:Envelope>"
+            )
+        };
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            reply(
+                "GetServices",
+                soap(&format!(
+                    "<d:GetServicesResponse><d:Service><d:Namespace>{MEDIA2}</d:Namespace><d:XAddr>/media2</d:XAddr></d:Service></d:GetServicesResponse>"
+                )),
+            ),
+            reply(
+                "GetProfiles",
+                media2(
+                    "<m2:GetProfilesResponse><m2:Profiles token='main&amp;1'><m2:Name>Main</m2:Name></m2:Profiles></m2:GetProfilesResponse>",
+                ),
+            ),
+            reply(
+                "GetStreamUri",
+                media2(
+                    "<m2:GetStreamUriResponse><m2:Uri>rtsp://camera:8554/live</m2:Uri></m2:GetStreamUriResponse>",
+                ),
+            ),
+        ]);
+        let camera = connect(&address, "user", "password").await.unwrap();
+        assert_eq!(camera.profiles[0].token, "main&1");
+        assert_eq!(
+            camera.stream_uri("main&1").await.unwrap(),
+            format!("rtsp://{}:8554/live", address.split(':').next().unwrap())
+        );
+        let received = server.join().unwrap();
+        let request = received.last().unwrap();
+        assert!(request.headers.starts_with("POST /media2 "));
+        assert!(
+            request
+                .headers
+                .contains(&format!("action=\"{MEDIA2}/GetStreamUri\""))
+        );
+        let doc = Document::parse(&request.body).unwrap();
+        let call = doc
+            .descendants()
+            .find(|n| n.has_tag_name((MEDIA2, "GetStreamUri")))
+            .unwrap();
+        let child = |name| {
+            call.children()
+                .find(|n| n.has_tag_name((MEDIA2, name)))
+                .and_then(|n| n.text())
+        };
+        assert_eq!(child("Protocol"), Some("RTSP"));
+        assert_eq!(child("ProfileToken"), Some("main&1"));
+        // Media2 has no Media1 stream setup.
+        assert!(!request.body.contains("StreamSetup"));
+    }
+
+    #[tokio::test]
+    async fn pan_tilt_without_a_movement_timeout_is_unsupported() {
+        let no_timeout = soap(&format!(
+            "<p:GetConfigurationOptionsResponse><p:PTZConfigurationOptions><t:Spaces>{PAN_TILT_SPACE}</t:Spaces></p:PTZConfigurationOptions></p:GetConfigurationOptionsResponse>"
+        ));
+        // A camera that cannot bound a movement might never stop.
+        assert!(parse_ptz_options(&no_timeout).unwrap().is_none());
+        let (address, server) = serve(vec![
+            time_reply(Utc::now()),
+            reply("GetDeviceInformation", soap(INFORMATION)),
+            reply(
+                "GetServices",
+                soap(&format!(
+                    "<d:GetServicesResponse><d:Service><d:Namespace>{MEDIA}</d:Namespace><d:XAddr>/media</d:XAddr></d:Service><d:Service><d:Namespace>{PTZ}</d:Namespace><d:XAddr>/ptz</d:XAddr></d:Service></d:GetServicesResponse>"
+                )),
+            ),
+            reply(
+                "GetProfiles",
+                soap(
+                    "<m:GetProfilesResponse><m:Profiles token='main'><t:Name>Main</t:Name><t:PTZConfiguration token='ptz'/></m:Profiles></m:GetProfilesResponse>",
+                ),
+            ),
+            reply("GetConfigurationOptions", no_timeout),
+        ]);
+        let camera = connect(&address, "user", "password").await.unwrap();
+        assert!(!camera.ptz_supported("main").await.unwrap());
+        // Movement is refused without asking the camera again.
+        let error = camera.ptz_move("main", 0.5, 0.0).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Continuous pan and tilt are not supported for this profile"
+        );
+        assert_eq!(server.join().unwrap().len(), 5);
     }
 }
