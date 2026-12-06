@@ -1,5 +1,6 @@
 //! Authentication and browser-origin checks for the optional LAN listener.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::{Host, Url};
 
@@ -15,7 +16,12 @@ pub fn authenticate(header: Option<&str>, username: &str, password: &str) -> boo
         return false;
     };
     let (user, pass) = decoded.split_at(split);
-    bool::from(user.ct_eq(username.as_bytes()) & pass[1..].ct_eq(password.as_bytes()))
+    // Compare fixed-size digests: `ct_eq` on slices returns early when the lengths
+    // differ, which would reveal the length of the configured credentials.
+    let digest = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
+    let user_matches = digest(user).ct_eq(&digest(username.as_bytes()));
+    let pass_matches = digest(&pass[1..]).ct_eq(&digest(password.as_bytes()));
+    bool::from(user_matches & pass_matches)
 }
 
 /// Accept IP literals and localhost, plus explicitly configured proxy hostnames.
@@ -77,6 +83,12 @@ mod tests {
         assert!(authenticate(Some("Basic dXNlcjpwYXNz"), "user", "pass"));
         assert!(!authenticate(Some("Basic dXNlcjpwYXNz"), "user", "wrong"));
         assert!(!authenticate(None, "user", "pass"));
+        // user:pas, user:passw and use:pass differ only in length.
+        assert!(!authenticate(Some("Basic dXNlcjpwYXM="), "user", "pass"));
+        assert!(!authenticate(Some("Basic dXNlcjpwYXNzdw=="), "user", "pass"));
+        assert!(!authenticate(Some("Basic dXNlOnBhc3M="), "user", "pass"));
+        // A password may itself contain a colon.
+        assert!(authenticate(Some("Basic dXNlcjpwYTpzcw=="), "user", "pa:ss"));
     }
 
     #[test]
