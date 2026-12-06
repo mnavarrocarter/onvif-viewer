@@ -660,56 +660,78 @@ fn parse_ptz_options(xml: &str) -> Result<Option<PtzOptions>, Error> {
     Ok(None)
 }
 
+/// Parse media profiles, skipping any the camera describes invalidly so one
+/// bad profile does not hide the others.
 fn parse_profiles(xml: &str, namespace: &str) -> Result<Vec<Profile>, Error> {
     let doc = parse_document(xml)?;
     let response = response_node(&doc, namespace, "GetProfilesResponse")?;
-    response
+    let mut profiles: Vec<Profile> = Vec::new();
+    let mut skipped = false;
+    for node in response
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "Profiles")
-        .map(|profile| {
-            let token = profile
-                .attribute("token")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| error("Camera returned a profile without a token"))?
-                .to_owned();
-            let name = descendant_text(profile, "Name")
-                .ok_or_else(|| error("Camera returned a profile without a name"))?;
-            let encoder = profile.descendants().find(|n| {
-                n.is_element()
-                    && matches!(
-                        n.tag_name().name(),
-                        "VideoEncoderConfiguration" | "VideoEncoder"
-                    )
-            });
-            let resolution = encoder.and_then(|n| {
-                n.descendants()
-                    .find(|n| n.is_element() && n.tag_name().name() == "Resolution")
-            });
-            let width = resolution
-                .and_then(|n| descendant_text(n, "Width"))
-                .and_then(|s| s.parse().ok());
-            let height = resolution
-                .and_then(|n| descendant_text(n, "Height"))
-                .and_then(|s| s.parse().ok());
-            let codec = encoder.and_then(|n| descendant_text(n, "Encoding"));
-            let audio_encoder = profile.descendants().find(|n| {
-                n.is_element()
-                    && matches!(
-                        n.tag_name().name(),
-                        "AudioEncoderConfiguration" | "AudioEncoder"
-                    )
-            });
-            let audio_codec = audio_encoder.and_then(|n| descendant_text(n, "Encoding"));
-            Ok(Profile {
-                token,
-                name,
-                width,
-                height,
-                codec,
-                audio_codec,
-            })
-        })
-        .collect()
+    {
+        match parse_profile(node) {
+            Some(profile) if !profiles.iter().any(|p| p.token == profile.token) => {
+                profiles.push(profile)
+            }
+            _ => skipped = true,
+        }
+    }
+    if profiles.is_empty() && skipped {
+        return Err(error("Camera returned no valid media profiles"));
+    }
+    Ok(profiles)
+}
+
+fn parse_profile(profile: Node<'_, '_>) -> Option<Profile> {
+    let token = profile
+        .attribute("token")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    // The profile's own name is a direct child; configurations have names too.
+    let name = profile
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Name")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| token.clone(), str::to_owned);
+    let encoder = profile.descendants().find(|n| {
+        n.is_element()
+            && matches!(
+                n.tag_name().name(),
+                "VideoEncoderConfiguration" | "VideoEncoder"
+            )
+    });
+    let resolution = encoder.and_then(|n| {
+        n.descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "Resolution")
+    });
+    let width = resolution
+        .and_then(|n| descendant_text(n, "Width"))
+        .and_then(|s| s.parse().ok());
+    let height = resolution
+        .and_then(|n| descendant_text(n, "Height"))
+        .and_then(|s| s.parse().ok());
+    let codec = encoder.and_then(|n| descendant_text(n, "Encoding"));
+    let audio_encoder = profile.descendants().find(|n| {
+        n.is_element()
+            && matches!(
+                n.tag_name().name(),
+                "AudioEncoderConfiguration" | "AudioEncoder"
+            )
+    });
+    let audio_codec = audio_encoder.and_then(|n| descendant_text(n, "Encoding"));
+    Some(Profile {
+        token,
+        name,
+        width,
+        height,
+        codec,
+        audio_codec,
+    })
 }
 
 #[cfg(test)]
@@ -880,6 +902,24 @@ mod tests {
             (profiles[1].width, profiles[1].codec.as_deref()),
             (None, None)
         );
+    }
+
+    #[test]
+    fn invalid_profiles_are_skipped_and_empty_names_default_to_the_token() {
+        let xml = soap(
+            "<m:GetProfilesResponse><m:Profiles token='blank'><t:Name/><t:VideoSourceConfiguration token='v'><t:Name>Source</t:Name></t:VideoSourceConfiguration></m:Profiles><m:Profiles><t:Name>No token</t:Name></m:Profiles><m:Profiles token=''><t:Name>Empty token</t:Name></m:Profiles><m:Profiles token='main'><t:Name>Main</t:Name></m:Profiles><m:Profiles token='main'><t:Name>Duplicate</t:Name></m:Profiles><m:Profiles token='unnamed'/></m:GetProfilesResponse>",
+        );
+        let profiles = parse_profiles(&xml, MEDIA).unwrap();
+        let names: Vec<_> = profiles
+            .iter()
+            .map(|p| (p.token.as_str(), p.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [("blank", "blank"), ("main", "Main"), ("unnamed", "unnamed")]
+        );
+        let empty = soap("<m:GetProfilesResponse/>");
+        assert!(parse_profiles(&empty, MEDIA).unwrap().is_empty());
     }
 
     #[test]
