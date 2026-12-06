@@ -3,27 +3,45 @@ name = "onvif-viewer"
 version.workspace = true
 edition = "2024"
 
+[features]
+default = ["lan-viewer"]
+# The LAN web viewer: an HTTP server that streams cameras to browsers over
+# WebRTC. Build with `--no-default-features` for the desktop viewer alone.
+lan-viewer = [
+    "dep:axum",
+    "dep:base64",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:tower-service",
+    "dep:web-media",
+    "tokio/net",
+]
+
 [dependencies]
 adw = { package = "libadwaita", version = "0.9.2", features = ["v1_4"] }
-axum = "0.8"
-base64 = "0.22"
+axum = { version = "0.8", optional = true }
+base64 = { version = "0.22", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gstreamer = "0.25"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"], optional = true }
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 onvif = { path = "../onvif" }
 recording = { path = "../recording" }
 rusqlite = "0.37"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-subtle = "2"
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
-tower-service = "0.3"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+tower-service = { version = "0.3", optional = true }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-web-media = { path = "../web-media" }
+web-media = { path = "../web-media", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

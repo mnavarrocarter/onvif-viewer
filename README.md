@@ -12,7 +12,7 @@ Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, GStreamer, SQLi
 
 ## Continuous integration
 
-Pull requests run independent checks for formatting, Clippy and workspace tests. They also check that the title and every commit header are Conventional Commit headers of at most 72 characters (for example, `fix: handle stream disconnects`); merge commits are skipped. New commits and edits to a pull request rerun these checks. Pushes to `main` run the Rust checks. Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
+Pull requests run independent checks for formatting, Clippy and workspace tests. They also check that the title and every commit header are Conventional Commit headers of at most 72 characters (for example, `fix: handle stream disconnects`); merge commits are skipped. New commits and edits to a pull request rerun these checks. Pushes to `main` run the Rust checks. Clippy also checks the app without the optional LAN viewer (`--no-default-features`). Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
 
 To run the Rust checks locally:
 
@@ -67,6 +67,8 @@ The camera library and selected profiles are stored in `${XDG_DATA_HOME:-~/.loca
 Camera credentials are used for ONVIF authentication and RTSP playback. Use HTTPS for the ONVIF service when available; ONVIF password digests do not encrypt camera traffic. Device service addresses must not contain credentials, query parameters, or fragments.
 
 ## Optional LAN web viewer
+
+The LAN viewer is built by default, behind the `lan-viewer` Cargo feature. Build with `cargo build --no-default-features` for the desktop viewer alone: it leaves out the HTTP server, the WebRTC pipeline and their dependencies, and the menu entry.
 
 The main menu's **LAN Web Viewer** settings enable the optional listener, choose its listen address and port, and set a Basic Authentication username and a password of at least 8 characters. It is disabled by default. The listen address defaults to `0.0.0.0` (all IPv4 interfaces); `::` usually accepts both IPv4 and IPv6, and `127.0.0.1` only browsers on this computer. The enabled state and settings persist across restarts; the password is stored in Secret Service. The application must remain running, and startup or bind failures are reported in the application. Settings are saved before they are applied: if they cannot be applied, for example because the port is in use, the viewer keeps running with its previous settings, and the saved ones take effect the next time the application starts unless you correct them. The dialog shows the address selected by the machine's default route, which may not be the interface reachable by your clients.
 

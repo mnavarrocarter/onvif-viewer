@@ -8,11 +8,17 @@ mod reconnect;
 mod settings;
 mod storage;
 mod timer;
+#[cfg(feature = "lan-viewer")]
 mod web_config;
+#[cfg(feature = "lan-viewer")]
 mod web_controller;
+#[cfg(feature = "lan-viewer")]
 mod web_ptz;
+#[cfg(feature = "lan-viewer")]
 mod web_security;
+#[cfg(feature = "lan-viewer")]
 mod web_server;
+#[cfg(feature = "lan-viewer")]
 mod web_settings;
 
 use std::cell::{Cell, RefCell};
@@ -153,6 +159,7 @@ struct Library {
     layout_size: Cell<(u32, i32)>,
     toasts: adw::ToastOverlay,
     header_add: glib::WeakRef<gtk::Button>,
+    #[cfg(feature = "lan-viewer")]
     web: web_controller::Controller,
     store: Rc<LibraryStore>,
     sources: RefCell<Vec<Source>>,
@@ -254,7 +261,10 @@ impl Library {
 
     fn refresh(self: &Rc<Self>) {
         let sources = self.sources.borrow().clone();
-        *self.web.sources.write().unwrap() = sources.clone();
+        #[cfg(feature = "lan-viewer")]
+        {
+            *self.web.sources.write().unwrap() = sources.clone();
+        }
         self.queue_grid_layout();
         let mut removed = Vec::new();
         self.tiles.borrow_mut().retain(|id, tile| {
@@ -1132,6 +1142,7 @@ fn build_ui(app: &Application) {
     let header = adw::HeaderBar::new();
     header.pack_start(&add);
     let menu = gtk::gio::Menu::new();
+    #[cfg(feature = "lan-viewer")]
     menu.append(Some("LAN Web Viewer"), Some("win.web-viewer"));
     menu.append(Some("About ONVIF Viewer"), Some("win.about"));
     let menu_button = gtk::MenuButton::builder()
@@ -1167,6 +1178,7 @@ fn build_ui(app: &Application) {
         }
     });
     window.add_action(&about);
+    #[cfg(feature = "lan-viewer")]
     let (web, web_startup) = web_controller::Controller::start();
     let library = Rc::new(Library {
         window: window.downgrade(),
@@ -1178,6 +1190,7 @@ fn build_ui(app: &Application) {
         layout_size: Cell::new((0, 0)),
         toasts,
         header_add: add.downgrade(),
+        #[cfg(feature = "lan-viewer")]
         web,
         store: LibraryStore::new(start_store_worker(PersistentStore::open)),
         sources: RefCell::new(Vec::new()),
@@ -1189,27 +1202,30 @@ fn build_ui(app: &Application) {
         load_retry: load_retry.clone(),
         empty_add: empty_add.clone(),
     });
-    let weak = Rc::downgrade(&library);
-    await_store(web_startup, move |result| {
-        if let Err(error) = result
-            && let Some(library) = weak.upgrade()
-        {
-            library
-                .toasts
-                .add_toast(adw::Toast::new(&format!("LAN viewer: {error}")));
-        }
-    });
-    let web_action = gtk::gio::SimpleAction::new("web-viewer", None);
-    let weak = Rc::downgrade(&library);
-    web_action.connect_activate(move |_, _| {
-        if let Some(library) = weak.upgrade()
-            && let Some(parent) = library.window.upgrade()
-        {
-            let web = library.web.clone();
-            web_settings::open(&parent, move |config| web.apply(config));
-        }
-    });
-    window.add_action(&web_action);
+    #[cfg(feature = "lan-viewer")]
+    {
+        let weak = Rc::downgrade(&library);
+        await_store(web_startup, move |result| {
+            if let Err(error) = result
+                && let Some(library) = weak.upgrade()
+            {
+                library
+                    .toasts
+                    .add_toast(adw::Toast::new(&format!("LAN viewer: {error}")));
+            }
+        });
+        let web_action = gtk::gio::SimpleAction::new("web-viewer", None);
+        let weak = Rc::downgrade(&library);
+        web_action.connect_activate(move |_, _| {
+            if let Some(library) = weak.upgrade()
+                && let Some(parent) = library.window.upgrade()
+            {
+                let web = library.web.clone();
+                web_settings::open(&parent, move |config| web.apply(config));
+            }
+        });
+        window.add_action(&web_action);
+    }
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(&library);
@@ -1290,15 +1306,18 @@ fn build_ui(app: &Application) {
             library.shutting_down.set(true);
             // Keep the application alive until the LAN viewer has stopped its
             // browsers' pan/tilt movements.
-            let web_stopped = library.web.shutdown();
-            let hold = gtk::gio::Application::default().map(|app| app.hold());
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                let _hold = &hold;
-                match web_stopped.try_recv() {
-                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    _ => glib::ControlFlow::Break,
-                }
-            });
+            #[cfg(feature = "lan-viewer")]
+            {
+                let web_stopped = library.web.shutdown();
+                let hold = gtk::gio::Application::default().map(|app| app.hold());
+                glib::timeout_add_local(Duration::from_millis(100), move || {
+                    let _hold = &hold;
+                    match web_stopped.try_recv() {
+                        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                        _ => glib::ControlFlow::Break,
+                    }
+                });
+            }
             for tile in library.tiles.borrow().values() {
                 tile.ptz.shutdown();
                 tile.resume.set(false);
