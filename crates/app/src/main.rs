@@ -3,8 +3,10 @@ mod finalize;
 mod grid_playback;
 mod ptz;
 mod ptz_lease;
+mod reconnect;
 mod settings;
 mod storage;
+mod timer;
 mod web_config;
 mod web_controller;
 mod web_ptz;
@@ -188,6 +190,8 @@ struct Tile {
     play: gtk::Button,
     open_feeds: Cell<usize>,
     resume: Cell<bool>,
+    /// Refreshes the play button while the tile plays.
+    play_refresh: timer::SingleTimer,
 }
 
 impl Tile {
@@ -204,17 +208,18 @@ impl Tile {
 
     fn watch_playback(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(tile) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            tile.update_play_button();
-            if tile.playback.is_playing() {
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
+        self.play_refresh
+            .start(Duration::from_millis(250), move || {
+                let Some(tile) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                tile.update_play_button();
+                if tile.playback.is_playing() {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
+            });
     }
 }
 
@@ -247,6 +252,41 @@ impl Library {
     fn deactivate_ptz(&self) {
         for tile in self.tiles.borrow().values() {
             tile.ptz.deactivate();
+        }
+    }
+
+    /// Tells every tile whether it can be seen: it is out of view while the
+    /// window is minimized or suspended, or while the tile is scrolled away.
+    /// A tile that cannot be measured counts as seen.
+    fn update_visibility(&self) {
+        let window_hidden = self.window.upgrade().is_some_and(|window| {
+            let minimized = window
+                .surface()
+                .and_downcast::<gtk::gdk::Toplevel>()
+                .is_some_and(|toplevel| {
+                    toplevel
+                        .state()
+                        .contains(gtk::gdk::ToplevelState::MINIMIZED)
+                });
+            // GTK 4.12 and later report windows the compositor hides, such
+            // as minimized ones on Wayland, as suspended.
+            let suspended =
+                window.find_property("suspended").is_some() && window.property::<bool>("suspended");
+            minimized || suspended
+        });
+        let (width, height) = (self.scroll.width() as f32, self.scroll.height() as f32);
+        for tile in self.tiles.borrow().values() {
+            let in_view = !tile.widget.is_mapped()
+                || tile
+                    .widget
+                    .compute_bounds(&self.scroll)
+                    .is_none_or(|bounds| {
+                        bounds.x() < width
+                            && bounds.y() < height
+                            && bounds.x() + bounds.width() > 0.0
+                            && bounds.y() + bounds.height() > 0.0
+                    });
+            tile.playback.set_hidden(window_hidden || !in_view);
         }
     }
 
@@ -290,6 +330,8 @@ impl Library {
                     .grid_wrapper
                     .set_size_request(layout.1 + 2 * GRID_MARGIN, -1);
             }
+            drop(sources);
+            library.update_visibility();
         });
     }
 
@@ -431,16 +473,32 @@ impl Library {
         controls.append(playback.snapshot_button());
         controls.append(playback.record_button());
         let choices = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        choices.set_margin_top(6);
         choices.set_margin_bottom(6);
-        choices.set_margin_start(6);
-        choices.set_margin_end(6);
+        // Tiles always play the lowest-resolution profile to keep the grid
+        // light; this choice is the profile the camera window opens with.
+        let heading = gtk::Label::new(Some("Camera Window Profile"));
+        heading.add_css_class("heading");
+        heading.set_xalign(0.0);
+        let explanation = gtk::Label::new(Some(
+            "Opening the camera shows this profile. Grid tiles always play the lowest resolution.",
+        ));
+        explanation.add_css_class("dim-label");
+        explanation.set_wrap(true);
+        explanation.set_max_width_chars(32);
+        explanation.set_xalign(0.0);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        menu.set_margin_top(6);
+        menu.set_margin_start(6);
+        menu.set_margin_end(6);
+        menu.append(&heading);
+        menu.append(&explanation);
+        menu.append(&choices);
         let popover = gtk::Popover::new();
-        popover.set_child(Some(&choices));
+        popover.set_child(Some(&menu));
         let profiles = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .popover(&popover)
-            .tooltip_text("Select Profile")
+            .tooltip_text("Camera Window Profile")
             .build();
         profiles.add_css_class("flat");
         profiles.add_css_class("circular");
@@ -459,6 +517,7 @@ impl Library {
             play: play.clone(),
             open_feeds: Cell::new(0),
             resume: Cell::new(false),
+            play_refresh: timer::SingleTimer::default(),
         });
 
         let weak_tile = Rc::downgrade(&tile);
@@ -1343,7 +1402,25 @@ fn build_ui(app: &Application) {
                 library.queue_grid_layout();
             }
         });
+        let weak = Rc::downgrade(&library);
+        adjustment.connect_value_changed(move |_| {
+            if let Some(library) = weak.upgrade() {
+                library.update_visibility();
+            }
+        });
     }
+    let weak = Rc::downgrade(&library);
+    window.connect_realize(move |window| {
+        let Some(toplevel) = window.surface().and_downcast::<gtk::gdk::Toplevel>() else {
+            return;
+        };
+        let weak = weak.clone();
+        toplevel.connect_state_notify(move |_| {
+            if let Some(library) = weak.upgrade() {
+                library.update_visibility();
+            }
+        });
+    });
     let weak = Rc::downgrade(&library);
     window.connect_close_request(move |_| {
         if let Some(library) = weak.upgrade() {

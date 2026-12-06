@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
@@ -28,6 +29,9 @@ const EOS_FALLBACK: Duration = Duration::from_secs(5);
 /// media is a few hundred bytes, and a fraction of a second of video is not
 /// worth keeping.
 const MIN_RECORDING_BYTES: u64 = 4096;
+/// How long a stop waits for tracks it released from the [`TrackGate`] to
+/// bring a video keyframe before concluding that nothing was recorded.
+const KEYFRAME_GRACE: Duration = Duration::from_millis(500);
 const NOTHING_RECORDED: &str =
     "Nothing was recorded because no video or audio arrived from the camera.";
 /// How long to wait for the camera's other tracks after the first one starts.
@@ -190,9 +194,12 @@ fn drive(
         match commands.try_recv() {
             Ok(Command::Stop) | Err(TryRecvError::Disconnected) if stopping_since.is_none() => {
                 // Held tracks would also hold back EOS, so release them first.
-                // Without any track the muxer has nothing to finalize, and
-                // the pipeline would never start playing to pass EOS on.
-                if !gate.open() {
+                // Without any track, or before video reached its first
+                // keyframe, the muxer has nothing to finalize, and the
+                // pipeline would never start playing to pass EOS on. Held
+                // tracks may still bring the keyframe, so they get a moment.
+                let released = gate.is_open();
+                if !gate.open() || (released && gate.awaiting_keyframe()) {
                     return Err(NOTHING_RECORDED.into());
                 }
                 stopping_since = Some(Instant::now());
@@ -210,6 +217,9 @@ fn drive(
             eos_sent = true;
         }
         if let Some(since) = stopping_since {
+            if !announced && gate.awaiting_keyframe() && since.elapsed() > KEYFRAME_GRACE {
+                return Err(NOTHING_RECORDED.into());
+            }
             // The camera side may never pass EOS on, for example when its
             // connection stalled, so end the tracks at the muxer instead.
             if !muxer_finished && since.elapsed() > EOS_FALLBACK {
@@ -350,6 +360,7 @@ fn build_pipeline(
         };
         let media = structure.get::<&str>("media").unwrap_or("");
         let encoding = structure.get::<&str>("encoding-name").unwrap_or("");
+        let video = media == "video";
         let branch = match (media, encoding) {
             ("video", "H264") => "rtph264depay ! h264parse config-interval=-1",
             ("video", "H265") => "rtph265depay ! h265parse config-interval=-1",
@@ -364,7 +375,7 @@ fn build_pipeline(
             .zip(weak_mux.upgrade())
             .ok_or(())
             .and_then(|(pipeline, mux)| {
-                add_recording_stream(&pipeline, &mux, &added, pad, branch).map_err(|_| ())
+                add_recording_stream(&pipeline, &mux, &added, pad, branch, video).map_err(|_| ())
             });
         if result.is_err() {
             gst::element_error!(
@@ -390,6 +401,9 @@ fn build_pipeline(
 struct TrackGate {
     settle: Duration,
     state: Mutex<GateState>,
+    /// Recorded video tracks still dropping frames until their first
+    /// keyframe.
+    awaiting_keyframes: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -421,6 +435,7 @@ impl TrackGate {
         Self {
             settle,
             state: Mutex::default(),
+            awaiting_keyframes: Arc::default(),
         }
     }
 
@@ -430,6 +445,16 @@ impl TrackGate {
         let mut state = self.state.lock().unwrap();
         Self::release(&mut state);
         state.first_track.is_some()
+    }
+
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().open
+    }
+
+    /// Whether a recorded video track has not reached its first keyframe,
+    /// so nothing has been written for it yet.
+    fn awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframes.load(Ordering::Acquire) > 0
     }
 
     fn open_if_settled(&self, now: Instant) {
@@ -458,11 +483,16 @@ fn add_recording_stream(
     gate: &TrackGate,
     pad: &gst::Pad,
     description: &str,
+    video: bool,
 ) -> Result<(), gst::glib::BoolError> {
     // Keep the gate locked while linking so it cannot open half-way through.
     let mut state = gate.state.lock().unwrap();
     if state.hold(pad) {
-        link_recording_stream(pipeline, mux, pad, description)
+        let keyframe = video.then(|| {
+            gate.awaiting_keyframes.fetch_add(1, Ordering::AcqRel);
+            Arc::clone(&gate.awaiting_keyframes)
+        });
+        link_recording_stream(pipeline, mux, pad, description, keyframe)
     } else {
         discard_stream(pipeline, pad)
     }
@@ -483,14 +513,28 @@ fn discard_stream(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<(), gst::g
     Ok(())
 }
 
+/// Links a camera track to the muxer. A video track, given the count of
+/// tracks `awaiting_keyframe`, is recorded from its first keyframe: the
+/// camera's stream is joined mid-sequence, and frames before the first
+/// keyframe refer to pictures the recording never had, so players would show
+/// them corrupted. The count goes down once the keyframe has passed.
 fn link_recording_stream(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     pad: &gst::Pad,
     description: &str,
+    awaiting_keyframe: Option<Arc<AtomicUsize>>,
 ) -> Result<(), gst::glib::BoolError> {
     let bin = gst::parse::bin_from_description(description, true)
         .map_err(|_| gst::glib::bool_error!("Could not create recording stream"))?;
+    if let Some(awaiting) = awaiting_keyframe {
+        let output = bin
+            .static_pad("src")
+            .ok_or_else(|| gst::glib::bool_error!("Missing recording source pad"))?;
+        drop_until_keyframe(&output, move || {
+            awaiting.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
     pipeline.add(&bin)?;
     bin.link(mux)?;
     bin.sync_state_with_parent()?;
@@ -500,6 +544,35 @@ fn link_recording_stream(
     pad.link(&sink)
         .map_err(|_| gst::glib::bool_error!("Could not link recording stream"))?;
     Ok(())
+}
+
+/// Drops the frames passing `pad` until its first keyframe, then calls
+/// `passed` and removes itself.
+fn drop_until_keyframe(pad: &gst::Pad, passed: impl Fn() + Send + Sync + 'static) {
+    let delta = |buffer: &gst::BufferRef| buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, info| match &mut info.data {
+            Some(gst::PadProbeData::Buffer(buffer)) if delta(buffer) => gst::PadProbeReturn::Drop,
+            Some(gst::PadProbeData::BufferList(list)) => {
+                match list.iter().position(|buffer| !delta(buffer)) {
+                    None => gst::PadProbeReturn::Drop,
+                    Some(first) => {
+                        if first > 0 {
+                            list.make_mut().remove(..first);
+                        }
+                        passed();
+                        gst::PadProbeReturn::Remove
+                    }
+                }
+            }
+            Some(gst::PadProbeData::Buffer(_)) => {
+                passed();
+                gst::PadProbeReturn::Remove
+            }
+            _ => gst::PadProbeReturn::Ok,
+        },
+    );
 }
 
 /// Validates the destination before the worker starts, producing an actionable
@@ -559,6 +632,7 @@ mod tests {
             gate,
             &source.static_pad("src").unwrap(),
             branch,
+            branch.starts_with("rtph26"),
         )
         .unwrap();
         source.sync_state_with_parent().unwrap();
@@ -659,6 +733,140 @@ mod tests {
         );
         worker.join().unwrap();
         assert_eq!(played_tracks(&path), ["video_0"]);
+    }
+
+    /// Whether the first video frame of a recording is a keyframe.
+    fn starts_at_keyframe(path: &Path) -> bool {
+        let decoder =
+            gst::parse::launch("filesrc name=input ! matroskademux ! fakesink name=output")
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+        decoder
+            .by_name("input")
+            .unwrap()
+            .set_property("location", path.to_str().unwrap());
+        let (first_tx, first) = mpsc::sync_channel(1);
+        decoder
+            .by_name("output")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    let _ =
+                        first_tx.try_send(!buffer.flags().contains(gst::BufferFlags::DELTA_UNIT));
+                }
+                gst::PadProbeReturn::Remove
+            });
+        decoder.set_state(gst::State::Playing).unwrap();
+        let keyframe = first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the recording holds no video");
+        decoder.set_state(gst::State::Null).unwrap();
+        keyframe
+    }
+
+    #[test]
+    fn recording_joined_mid_sequence_starts_at_a_keyframe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, Duration::from_millis(200));
+        let camera = add_track(
+            &pipeline,
+            &gate,
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! identity name=join ! rtph264pay",
+            H264_BRANCH,
+        );
+        // The camera's stream is joined part-way between two keyframes.
+        let skipped = std::sync::atomic::AtomicU32::new(0);
+        camera
+            .by_name("join")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Remove
+                }
+            });
+        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Started)
+        );
+        thread::sleep(Duration::from_millis(1500));
+        commands.send(Command::Stop).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Finished)
+        );
+        worker.join().unwrap();
+        assert!(
+            starts_at_keyframe(&path),
+            "the recording started mid-sequence"
+        );
+    }
+
+    /// Adds a camera track with a keyframe every ten seconds, joined just
+    /// after one.
+    fn add_long_gop_track(pipeline: &gst::Pipeline, gate: &TrackGate) {
+        let camera = add_track(
+            pipeline,
+            gate,
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=150 ! identity name=join ! rtph264pay",
+            H264_BRANCH,
+        );
+        let skipped = std::sync::atomic::AtomicU32::new(0);
+        camera
+            .by_name("join")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if skipped.fetch_add(1, Ordering::Relaxed) < 5 {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Remove
+                }
+            });
+    }
+
+    /// Stops a recording `after` it started, before its first keyframe, and
+    /// checks that it ends at once with nothing recorded and no file.
+    fn stop_before_keyframe(settle: Duration, after: Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, settle);
+        add_long_gop_track(&pipeline, &gate);
+        let (commands, events, worker) = spawn_worker(pipeline, Arc::clone(&gate), &path);
+        thread::sleep(after);
+        commands.send(Command::Stop).unwrap();
+        let stopped = Instant::now();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::Failed(NOTHING_RECORDED.into()))
+        );
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "stopping took {:?}",
+            stopped.elapsed()
+        );
+        worker.join().unwrap();
+        assert!(!path.exists(), "the empty recording was left behind");
+    }
+
+    #[test]
+    fn stop_before_the_first_keyframe_ends_at_once_without_a_file() {
+        stop_before_keyframe(Duration::from_millis(200), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn stop_while_tracks_are_held_without_a_keyframe_ends_without_a_file() {
+        // The camera's tracks are still held waiting for other tracks.
+        stop_before_keyframe(Duration::from_secs(3600), Duration::from_millis(500));
     }
 
     #[test]
@@ -871,6 +1079,7 @@ mod tests {
             &pipeline.by_name("mux").unwrap(),
             &source.static_pad("src").unwrap(),
             "rtppcmadepay",
+            None,
         )
         .unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();

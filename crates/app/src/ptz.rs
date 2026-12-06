@@ -8,6 +8,7 @@ use adw::{glib, gtk};
 use tokio::sync::watch;
 
 use crate::storage::Source;
+use crate::timer::SingleTimer;
 
 const PTZ_RENEW_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -28,6 +29,55 @@ struct PtzRequest {
 enum PtzEvent {
     Supported(u64, bool),
     Error(u64, String),
+}
+
+/// Connects to the target's camera and asks whether its profile supports
+/// pan and tilt.
+async fn check_support(target: &PtzTarget) -> Result<(onvif::Camera, bool), onvif::Error> {
+    let camera = onvif::connect(
+        &target.source.address,
+        &target.source.username,
+        &target.source.password,
+    )
+    .await?;
+    let supported = camera.ptz_supported(&target.token).await?;
+    Ok((camera, supported))
+}
+
+/// Checks support once on a short-lived thread, so the button can show it
+/// before the worker runs. Dropping the returned sender cancels the check.
+fn spawn_support_check(
+    target: PtzTarget,
+) -> std::io::Result<(Receiver<PtzEvent>, watch::Sender<bool>)> {
+    let (event_tx, event_rx) = mpsc::channel();
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    std::thread::Builder::new()
+        .name("camera-ptz-check".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = event_tx.send(PtzEvent::Error(target.generation, error.to_string()));
+                    return;
+                }
+            };
+            let event = runtime.block_on(async {
+                tokio::select! {
+                    _ = cancel_rx.changed() => None,
+                    result = check_support(&target) => Some(match result {
+                        Ok((_, supported)) => PtzEvent::Supported(target.generation, supported),
+                        Err(error) => PtzEvent::Error(target.generation, error.to_string()),
+                    }),
+                }
+            });
+            if let Some(event) = event {
+                let _ = event_tx.send(event);
+            }
+        })?;
+    Ok((event_rx, cancel_tx))
 }
 
 // One worker serializes movement and stop requests across profile changes.
@@ -66,18 +116,7 @@ async fn run_ptz(mut requests: watch::Receiver<PtzRequest>, events: mpsc::Sender
             && failed_generation != generation
             && let Some(target) = &request.target
         {
-            let result = async {
-                let camera = onvif::connect(
-                    &target.source.address,
-                    &target.source.username,
-                    &target.source.password,
-                )
-                .await?;
-                let supported = camera.ptz_supported(&target.token).await?;
-                Ok::<_, onvif::Error>((camera, supported))
-            }
-            .await;
-            match result {
+            match check_support(target).await {
                 Ok((camera, supported)) => {
                     let _ = events.send(PtzEvent::Supported(target.generation, supported));
                     if supported {
@@ -161,10 +200,20 @@ async fn run_ptz(mut requests: watch::Receiver<PtzRequest>, events: mpsc::Sender
     }
 }
 
+/// The arrow-key pan/tilt control of one camera view. Support is checked up
+/// front by a short-lived thread. The worker thread, which moves the camera
+/// and keeps a camera connection, is only started when the control is first
+/// turned on, so a grid of cameras nobody steers does not keep one per tile.
 pub(crate) struct PtzControl {
     button: gtk::ToggleButton,
-    request: Option<watch::Sender<PtzRequest>>,
+    request: RefCell<Option<watch::Sender<PtzRequest>>>,
     events: RefCell<Option<Receiver<PtzEvent>>>,
+    /// The result of a running support check, and its cancellation.
+    support_check: RefCell<Option<(Receiver<PtzEvent>, watch::Sender<bool>)>>,
+    /// Collects the worker's and the support check's events while they run.
+    events_poll: SingleTimer,
+    /// What the worker controls once it starts.
+    target: RefCell<Option<PtzTarget>>,
     generation: Cell<u64>,
     keys: Cell<[bool; 4]>,
     stopped: Cell<bool>,
@@ -212,7 +261,47 @@ impl PtzControl {
             let _ = cr.stroke();
         });
         button.set_child(Some(&icon));
-        let (request_tx, request_rx) = watch::channel(PtzRequest::default());
+        let control = Rc::new(Self {
+            button: button.clone(),
+            request: RefCell::new(None),
+            events: RefCell::new(None),
+            support_check: RefCell::new(None),
+            events_poll: SingleTimer::default(),
+            target: RefCell::new(None),
+            generation: Cell::new(0),
+            keys: Cell::new([false; 4]),
+            stopped: Cell::new(false),
+            on_error: Box::new(on_error),
+        });
+        let weak = Rc::downgrade(&control);
+        button.connect_toggled(move |button| {
+            icon.queue_draw();
+            let Some(control) = weak.upgrade() else {
+                return;
+            };
+            if button.is_active() {
+                control.start_worker();
+            } else {
+                control.clear_keys();
+            }
+        });
+        control.configure(source, token);
+        control
+    }
+
+    /// Starts the worker for the configured target, unless it runs already.
+    fn start_worker(self: &Rc<Self>) {
+        if self.stopped.get() || self.request.borrow().is_some() {
+            return;
+        }
+        let request = PtzRequest {
+            target: self.target.borrow().clone(),
+            ..PtzRequest::default()
+        };
+        if request.target.is_none() {
+            return;
+        }
+        let (request_tx, request_rx) = watch::channel(request);
         let (event_tx, event_rx) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("camera-ptz".into())
@@ -227,71 +316,88 @@ impl PtzControl {
                     }
                 }
             });
-        let started = worker.is_ok();
-        let control = Rc::new(Self {
-            button: button.clone(),
-            request: started.then_some(request_tx),
-            events: RefCell::new(started.then_some(event_rx)),
-            generation: Cell::new(0),
-            keys: Cell::new([false; 4]),
-            stopped: Cell::new(false),
-            on_error: Box::new(on_error),
-        });
-        let weak = Rc::downgrade(&control);
-        button.connect_toggled(move |button| {
-            icon.queue_draw();
-            if !button.is_active()
-                && let Some(control) = weak.upgrade()
-            {
-                control.clear_keys();
-            }
-        });
-        control.configure(source, token);
-        if !started {
-            (control.on_error)("Could not start the pan/tilt worker.".into());
+        if worker.is_err() {
+            self.deactivate();
+            self.button.set_sensitive(false);
+            self.button
+                .set_tooltip_text(Some("Could not start the pan/tilt worker"));
+            (self.on_error)("Could not start the pan/tilt worker.".into());
+            return;
         }
-        let weak = Rc::downgrade(&control);
-        glib::timeout_add_local(Duration::from_millis(100), move || {
+        *self.request.borrow_mut() = Some(request_tx);
+        *self.events.borrow_mut() = Some(event_rx);
+        self.poll_events();
+    }
+
+    /// Collects events while the worker or a support check runs.
+    fn poll_events(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.events_poll.start(Duration::from_millis(100), move || {
             let Some(control) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if control.stopped.get() {
-                return glib::ControlFlow::Break;
-            }
             control.poll();
-            glib::ControlFlow::Continue
+            if control.stopped.get()
+                || (control.events.borrow().is_none() && control.support_check.borrow().is_none())
+            {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
         });
-        control
     }
 
     pub(crate) fn button(&self) -> gtk::ToggleButton {
         self.button.clone()
     }
 
-    pub(crate) fn configure(&self, source: Source, token: Option<String>) {
+    pub(crate) fn configure(self: &Rc<Self>, source: Source, token: Option<String>) {
         self.deactivate();
-        self.button.set_sensitive(false);
-        self.button
-            .set_tooltip_text(Some("Checking pan/tilt support…"));
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
-        if !self.stopped.get()
-            && let Some(sender) = &self.request
-        {
+        let target = token.map(|token| PtzTarget {
+            source,
+            token,
+            generation,
+        });
+        *self.target.borrow_mut() = target.clone();
+        // A check for the previous target no longer matters.
+        self.support_check.borrow_mut().take();
+        if self.stopped.get() {
+            return;
+        }
+        if let Some(sender) = &*self.request.borrow() {
+            self.button.set_sensitive(false);
+            self.button
+                .set_tooltip_text(Some("Checking pan/tilt support…"));
             sender.send_modify(|request| {
                 request.direction = (0.0, 0.0);
-                request.target = token.map(|token| PtzTarget {
-                    source,
-                    token,
-                    generation,
-                });
+                request.target = target;
             });
+        } else if let Some(target) = target {
+            self.button.set_sensitive(false);
+            match spawn_support_check(target) {
+                Ok(check) => {
+                    self.button
+                        .set_tooltip_text(Some("Checking pan/tilt support…"));
+                    *self.support_check.borrow_mut() = Some(check);
+                    self.poll_events();
+                }
+                Err(_) => {
+                    self.button
+                        .set_tooltip_text(Some("Could not check pan/tilt support"));
+                }
+            }
+        } else {
+            self.button.set_sensitive(false);
+            self.button
+                .set_tooltip_text(Some("Pan and tilt are not available for this camera"));
         }
     }
 
     fn clear_keys(&self) {
         self.keys.set([false; 4]);
-        if let Some(sender) = &self.request {
+        if let Some(sender) = &*self.request.borrow() {
             sender.send_modify(|request| request.direction = (0.0, 0.0));
         }
     }
@@ -303,9 +409,10 @@ impl PtzControl {
 
     pub(crate) fn shutdown(&self) {
         if !self.stopped.replace(true) {
+            self.support_check.borrow_mut().take();
             self.deactivate();
             self.button.set_sensitive(false);
-            if let Some(sender) = &self.request {
+            if let Some(sender) = &*self.request.borrow() {
                 sender.send_modify(|request| request.shutdown = true);
             }
         }
@@ -330,34 +437,61 @@ impl PtzControl {
                 (i32::from(keys[1]) - i32::from(keys[0])) as f32 * 0.5,
                 (i32::from(keys[2]) - i32::from(keys[3])) as f32 * 0.5,
             );
-            if let Some(sender) = &self.request {
+            if let Some(sender) = &*self.request.borrow() {
                 sender.send_modify(|request| request.direction = direction);
             }
         }
         true
     }
 
+    fn handle(&self, event: PtzEvent) {
+        match event {
+            PtzEvent::Supported(generation, supported) => {
+                if generation == self.generation.get() {
+                    if !supported {
+                        self.deactivate();
+                    }
+                    self.button.set_sensitive(supported);
+                    self.button.set_tooltip_text(Some(if supported {
+                        "Enable arrow-key pan and tilt"
+                    } else {
+                        "Pan and tilt are not supported for this profile"
+                    }));
+                }
+            }
+            PtzEvent::Error(generation, error) => {
+                if generation == self.generation.get() || generation == 0 {
+                    self.deactivate();
+                    self.button.set_sensitive(false);
+                    self.button
+                        .set_tooltip_text(Some("Pan and tilt are unavailable after an error"));
+                }
+                (self.on_error)(error);
+            }
+        }
+    }
+
     fn poll(&self) {
+        let checked = self
+            .support_check
+            .borrow()
+            .as_ref()
+            .map(|(events, _)| events.try_recv());
+        match checked {
+            Some(Ok(event)) => {
+                self.support_check.borrow_mut().take();
+                self.handle(event);
+            }
+            // The check was cancelled, or its thread ended without a result.
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.support_check.borrow_mut().take();
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
         loop {
             let event = self.events.borrow().as_ref().map(Receiver::try_recv);
             match event {
-                Some(Ok(PtzEvent::Supported(generation, supported))) => {
-                    if generation == self.generation.get() {
-                        self.button.set_sensitive(supported);
-                        self.button.set_tooltip_text(Some(if supported {
-                            "Enable arrow-key pan and tilt"
-                        } else {
-                            "Pan and tilt are not supported for this profile"
-                        }));
-                    }
-                }
-                Some(Ok(PtzEvent::Error(generation, error))) => {
-                    if generation == self.generation.get() || generation == 0 {
-                        self.deactivate();
-                        self.button.set_sensitive(false);
-                    }
-                    (self.on_error)(error);
-                }
+                Some(Ok(event)) => self.handle(event),
                 Some(Err(TryRecvError::Disconnected)) => {
                     *self.events.borrow_mut() = None;
                     self.deactivate();
@@ -374,5 +508,65 @@ impl PtzControl {
 impl Drop for PtzControl {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn target(address: String) -> PtzTarget {
+        PtzTarget {
+            source: Source {
+                id: 1,
+                name: "Camera".into(),
+                address,
+                username: String::new(),
+                password: String::new(),
+                model: String::new(),
+                serial: String::new(),
+                profiles: Vec::new(),
+                selected_profile: None,
+                needs_credentials: false,
+                invalid_address: false,
+            },
+            token: "profile".into(),
+            generation: 7,
+        }
+    }
+
+    #[test]
+    fn support_check_reports_once_and_ends() {
+        // Nothing listens on this port, so the connection is refused at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (events, _cancel) = spawn_support_check(target(address)).unwrap();
+        let event = events.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(event, PtzEvent::Error(7, _)));
+        // The thread ends after reporting.
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn cancelled_support_check_ends_without_a_result() {
+        // A camera that accepts the connection but never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", silent.local_addr().unwrap());
+        let (events, cancel) = spawn_support_check(target(address)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let cancelled = Instant::now();
+        drop(cancel);
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(cancelled.elapsed() < Duration::from_secs(2));
+        drop(silent);
     }
 }

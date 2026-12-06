@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use adw::{glib, gtk};
@@ -9,9 +9,14 @@ use gst::prelude::*;
 use gstreamer as gst;
 use tokio::sync::watch;
 
+use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
 
 const RTSP_LATENCY_MS: u32 = 500;
+/// A playing tile that stays out of view this long, scrolled away or with
+/// its window minimized, stops streaming until it is seen again, unless its
+/// sound can be heard.
+const HIDDEN_GRACE: Duration = Duration::from_secs(10);
 
 pub(crate) fn lowest_resolution_profile(profiles: &[onvif::Profile]) -> Option<&onvif::Profile> {
     profiles
@@ -27,13 +32,68 @@ pub(crate) fn lowest_resolution_profile(profiles: &[onvif::Profile]) -> Option<&
         .or_else(|| profiles.first())
 }
 
+/// What a playing tile is doing, for [`next_step`].
+struct Activity {
+    /// The user wants the tile to play.
+    playing: bool,
+    /// It is connecting to the camera or playing its stream.
+    streaming: bool,
+    /// Its stream was closed because the tile was out of view.
+    paused: bool,
+    /// Its sound can be heard: it is unmuted with some volume. Someone may
+    /// be listening, so it keeps playing out of view.
+    audible: bool,
+    hidden_since: Option<Instant>,
+    retry_at: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    /// Close the stream of a tile that stayed out of view.
+    Pause,
+    /// Connect again after a pause or a failure.
+    Reconnect,
+}
+
+fn next_step(activity: &Activity, now: Instant) -> Step {
+    if !activity.playing {
+        return Step::Wait;
+    }
+    match activity.hidden_since {
+        Some(since)
+            if !activity.paused
+                && !activity.audible
+                && now.duration_since(since) >= HIDDEN_GRACE =>
+        {
+            Step::Pause
+        }
+        Some(_) => Step::Wait,
+        None if !activity.streaming
+            && (activity.paused || activity.retry_at.is_some_and(|at| now >= at)) =>
+        {
+            Step::Reconnect
+        }
+        None => Step::Wait,
+    }
+}
+
 enum Response {
     Stream(String),
     Failed(String),
 }
 
 struct State {
+    /// Whether the user wants the tile to play. It stays set while the
+    /// stream waits to reconnect.
     playing: bool,
+    /// When to reconnect a stream that ended or failed.
+    retry_at: Option<Instant>,
+    backoff: Backoff,
+    /// Since when the tile has been out of view, while it is.
+    hidden_since: Option<Instant>,
+    /// The stream was closed because the tile was out of view.
+    paused: bool,
     muted: bool,
     volume: f64,
     cancel: Option<watch::Sender<bool>>,
@@ -106,6 +166,10 @@ impl GridPlayback {
             capture_polling: Cell::new(false),
             state: RefCell::new(State {
                 playing: false,
+                retry_at: None,
+                backoff: Backoff::default(),
+                hidden_since: None,
+                paused: false,
                 muted: true,
                 volume: 1.0,
                 cancel: None,
@@ -523,7 +587,13 @@ impl GridPlayback {
         if let Some(source) = self.state.borrow_mut().poll_source.take() {
             source.remove();
         }
-        self.state.borrow_mut().playing = true;
+        {
+            let mut state = self.state.borrow_mut();
+            state.playing = true;
+            state.retry_at = None;
+            state.backoff.reset();
+            state.paused = false;
+        }
         if !self.connect_camera() {
             return;
         }
@@ -542,13 +612,37 @@ impl GridPlayback {
             source.remove();
         }
         self.clear_playback();
-        self.state.borrow_mut().playing = false;
+        let mut state = self.state.borrow_mut();
+        state.playing = false;
+        state.retry_at = None;
+        state.paused = false;
+        drop(state);
         self.status.set_text("Stopped");
         self.status.set_visible(true);
     }
 
     pub fn is_playing(&self) -> bool {
         self.state.borrow().playing
+    }
+
+    /// Tells the tile whether it is out of view. A playing tile that stays
+    /// hidden for [`HIDDEN_GRACE`] stops streaming, and reconnects once it is
+    /// visible again.
+    pub fn set_hidden(&self, hidden: bool) {
+        let mut state = self.state.borrow_mut();
+        if state.hidden_since.is_some() != hidden {
+            state.hidden_since = hidden.then(Instant::now);
+        }
+    }
+
+    fn pause(&self) {
+        self.clear_playback();
+        let mut state = self.state.borrow_mut();
+        state.paused = true;
+        state.retry_at = None;
+        drop(state);
+        self.status.set_text("Paused while out of view");
+        self.status.set_visible(true);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -587,6 +681,10 @@ impl GridPlayback {
         *self.source.borrow_mut() = source;
         if reconnect && self.is_playing() {
             self.clear_playback();
+            let mut state = self.state.borrow_mut();
+            state.retry_at = None;
+            state.backoff.reset();
+            drop(state);
             self.connect_camera();
         }
     }
@@ -609,10 +707,28 @@ impl GridPlayback {
         self.update_capture_buttons();
     }
 
+    /// Stops playback for a failure that retrying cannot fix.
     fn fail(&self, message: &str) {
         self.clear_playback();
-        self.state.borrow_mut().playing = false;
+        let mut state = self.state.borrow_mut();
+        state.playing = false;
+        state.retry_at = None;
+        drop(state);
         self.status.set_text(message);
+        self.status.set_visible(true);
+    }
+
+    /// Closes a stream that ended or failed and reconnects it later, as long
+    /// as the tile should still play.
+    fn retry_later(&self, message: &str) {
+        self.clear_playback();
+        let now = Instant::now();
+        let mut state = self.state.borrow_mut();
+        let delay = state.backoff.next_delay(now);
+        state.retry_at = Some(now + delay);
+        drop(state);
+        self.status
+            .set_text(&reconnect::waiting_message(message, delay));
         self.status.set_visible(true);
     }
 
@@ -676,29 +792,28 @@ impl GridPlayback {
         let mut state = self.state.borrow_mut();
         state.cancel = Some(cancel_tx);
         state.responses = Some(response_rx);
+        state.paused = false;
         drop(state);
         self.status.set_text("Connecting to camera…");
         self.status.set_visible(true);
         true
     }
 
-    fn start_player(&self, uri: &str) -> Result<(), &'static str> {
-        gst::init().map_err(|_| "Could not initialize GStreamer.")?;
+    fn start_player(&self, uri: &str) -> Result<(), StartError> {
+        gst::init().map_err(|_| StartError::setup("Could not initialize GStreamer."))?;
         let source = self.source.borrow();
         let username = source.username.clone();
         let password = source.password.clone();
         drop(source);
-        let mut uri =
-            url::Url::parse(uri).map_err(|_| "The camera returned an invalid stream URI.")?;
+        let invalid = || StartError::temporary("The camera returned an invalid stream URI.");
+        let mut uri = url::Url::parse(uri).map_err(|_| invalid())?;
         if !uri.username().is_empty() || uri.password().is_some() {
-            uri.set_password(None)
-                .map_err(|_| "The camera returned an invalid stream URI.")?;
-            uri.set_username("")
-                .map_err(|_| "The camera returned an invalid stream URI.")?;
+            uri.set_password(None).map_err(|_| invalid())?;
+            uri.set_username("").map_err(|_| invalid())?;
         }
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .build()
-            .map_err(|_| "The GStreamer GTK4 video sink is not installed.")?;
+            .map_err(|_| StartError::setup("The GStreamer GTK4 video sink is not installed."))?;
         let paintable = sink.property::<gtk::gdk::Paintable>("paintable");
         let state = self.state.borrow();
         let player = gst::ElementFactory::make("playbin")
@@ -707,7 +822,7 @@ impl GridPlayback {
             .property("volume", state.volume)
             .property("mute", state.muted)
             .build()
-            .map_err(|_| "The GStreamer playback plugin is not installed.")?;
+            .map_err(|_| StartError::setup("The GStreamer playback plugin is not installed."))?;
         drop(state);
         player.connect("source-setup", false, move |values| {
             if let Ok(source) = values[1].get::<gst::Element>() {
@@ -733,7 +848,9 @@ impl GridPlayback {
                 let _ = player.set_state(gst::State::Null);
             });
             self.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            return Err("Could not start the stream. Check the camera and GStreamer plugins.");
+            return Err(StartError::temporary(
+                "Could not start the stream. Check the camera and GStreamer plugins.",
+            ));
         }
         self.state.borrow_mut().player = Some(player);
         self.state.borrow_mut().stream_uri = Some(uri.to_string());
@@ -759,32 +876,59 @@ impl GridPlayback {
                 match response {
                     Response::Stream(uri) => match self.start_player(&uri) {
                         Ok(()) => self.status.set_visible(false),
-                        Err(message) => self.fail(message),
+                        Err(error) if error.retry => self.retry_later(error.message),
+                        Err(error) => self.fail(error.message),
                     },
-                    Response::Failed(message) => self.fail(&message),
+                    Response::Failed(message) => self.retry_later(&message),
                 }
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.fail("Camera connection ended unexpectedly.");
+                self.retry_later("Camera connection ended unexpectedly.");
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
-        let bus = self
-            .state
-            .borrow()
-            .player
-            .as_ref()
-            .and_then(|player| player.bus());
-        if let Some(bus) = bus {
+        let player = self.state.borrow().player.clone();
+        if let Some(bus) = player.as_ref().and_then(|player| player.bus()) {
             while let Some(message) = bus.pop() {
-                if matches!(
-                    message.view(),
-                    gst::MessageView::Error(_) | gst::MessageView::Eos(_)
-                ) {
-                    self.fail("The stream ended or could not be played. Check the camera and GStreamer plugins.");
-                    break;
+                match message.view() {
+                    gst::MessageView::Error(_) | gst::MessageView::Eos(_) => {
+                        self.retry_later("The stream ended or could not be played.");
+                        break;
+                    }
+                    gst::MessageView::StateChanged(change)
+                        if change.current() == gst::State::Playing
+                            && change.src() == player.as_ref().map(|p| p.upcast_ref()) =>
+                    {
+                        self.state.borrow_mut().backoff.playing(Instant::now());
+                    }
+                    _ => {}
                 }
             }
+        }
+        let step = {
+            let mut state = self.state.borrow_mut();
+            let step = next_step(
+                &Activity {
+                    playing: state.playing,
+                    streaming: state.cancel.is_some() || state.player.is_some(),
+                    paused: state.paused,
+                    audible: !state.muted && state.volume > 0.0,
+                    hidden_since: state.hidden_since,
+                    retry_at: state.retry_at,
+                },
+                Instant::now(),
+            );
+            if step == Step::Reconnect {
+                state.retry_at = None;
+            }
+            step
+        };
+        match step {
+            Step::Pause => self.pause(),
+            Step::Reconnect => {
+                self.connect_camera();
+            }
+            Step::Wait => {}
         }
         if self.is_playing() {
             glib::ControlFlow::Continue
@@ -803,7 +947,95 @@ impl Drop for GridPlayback {
 
 #[cfg(test)]
 mod tests {
-    use super::lowest_resolution_profile;
+    use std::time::{Duration, Instant};
+
+    use super::{Activity, HIDDEN_GRACE, Step, lowest_resolution_profile, next_step};
+
+    #[test]
+    fn reconnects_when_a_failure_delay_has_passed() {
+        let now = Instant::now();
+        let waiting = Activity {
+            playing: true,
+            streaming: false,
+            paused: false,
+            audible: false,
+            hidden_since: None,
+            retry_at: Some(now + Duration::from_secs(2)),
+        };
+        assert_eq!(next_step(&waiting, now), Step::Wait);
+        assert_eq!(
+            next_step(&waiting, now + Duration::from_secs(2)),
+            Step::Reconnect
+        );
+        let stopped = Activity {
+            playing: false,
+            ..waiting
+        };
+        assert_eq!(
+            next_step(&stopped, now + Duration::from_secs(2)),
+            Step::Wait
+        );
+    }
+
+    #[test]
+    fn pauses_a_hidden_tile_and_resumes_it_when_seen() {
+        let now = Instant::now();
+        let hidden = Activity {
+            playing: true,
+            streaming: true,
+            paused: false,
+            audible: false,
+            hidden_since: Some(now),
+            retry_at: None,
+        };
+        assert_eq!(next_step(&hidden, now + HIDDEN_GRACE / 2), Step::Wait);
+        assert_eq!(next_step(&hidden, now + HIDDEN_GRACE), Step::Pause);
+        // A tile waiting to reconnect pauses as well, instead of reconnecting
+        // out of view.
+        let waiting = Activity {
+            streaming: false,
+            retry_at: Some(now),
+            ..hidden
+        };
+        assert_eq!(next_step(&waiting, now + HIDDEN_GRACE / 2), Step::Wait);
+        assert_eq!(next_step(&waiting, now + HIDDEN_GRACE), Step::Pause);
+        let paused = Activity {
+            streaming: false,
+            paused: true,
+            ..hidden
+        };
+        assert_eq!(next_step(&paused, now + HIDDEN_GRACE * 2), Step::Wait);
+        let seen = Activity {
+            hidden_since: None,
+            ..paused
+        };
+        assert_eq!(next_step(&seen, now), Step::Reconnect);
+        let stopped = Activity {
+            playing: false,
+            ..hidden
+        };
+        assert_eq!(next_step(&stopped, now + HIDDEN_GRACE), Step::Wait);
+    }
+
+    #[test]
+    fn keeps_playing_a_hidden_tile_that_can_be_heard() {
+        let now = Instant::now();
+        let audible = Activity {
+            playing: true,
+            streaming: true,
+            paused: false,
+            audible: true,
+            hidden_since: Some(now),
+            retry_at: None,
+        };
+        assert_eq!(next_step(&audible, now + HIDDEN_GRACE * 10), Step::Wait);
+        // Muted while out of view, it pauses once the grace period is over.
+        let muted = Activity {
+            audible: false,
+            ..audible
+        };
+        assert_eq!(next_step(&muted, now + HIDDEN_GRACE), Step::Pause);
+    }
 
     fn profile(token: &str, width: Option<u32>, height: Option<u32>) -> onvif::Profile {
         onvif::Profile {
