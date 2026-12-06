@@ -1675,6 +1675,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tower-service",
  "url",
  "uuid",
  "web-media",

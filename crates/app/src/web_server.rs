@@ -6,17 +6,17 @@ use crate::{
     web_security::{self, Login},
 };
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{ConnectInfo, Path, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use hyper::body::Incoming;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::GracefulShutdown,
-    service::TowerToHyperService,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot};
+use tower_service::Service as _;
 
 type Sources = Arc<RwLock<Vec<Source>>>;
 fn same_web_source(a: &Source, b: &Source) -> bool {
@@ -70,16 +71,58 @@ struct App {
 /// the server.
 #[derive(Clone, Copy)]
 struct Limits {
+    /// A new connection must start its first request within this time.
+    first_request_timeout: Duration,
     /// A connection must send a complete request head within this time, including
     /// while it sits idle between keep-alive requests.
     header_read_timeout: Duration,
     /// Further connections wait in the listen backlog until one closes.
     max_connections: usize,
+    /// Connections from one client address beyond this are closed at once, so one
+    /// host cannot hold every slot.
+    max_connections_per_client: usize,
 }
 const LIMITS: Limits = Limits {
+    first_request_timeout: Duration::from_secs(5),
     header_read_timeout: Duration::from_secs(10),
     max_connections: 64,
+    max_connections_per_client: 16,
 };
+
+/// Open connections per client address.
+#[derive(Clone, Default)]
+struct ClientConnections(Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>);
+/// Counts as one of its client's connections until dropped.
+struct ClientConnection {
+    clients: ClientConnections,
+    ip: IpAddr,
+}
+impl ClientConnections {
+    fn open(&self, ip: IpAddr, max: usize) -> Option<ClientConnection> {
+        let ip = ip.to_canonical();
+        let mut open = self.0.lock().unwrap();
+        let count = open.entry(ip).or_default();
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(ClientConnection {
+            clients: self.clone(),
+            ip,
+        })
+    }
+}
+impl Drop for ClientConnection {
+    fn drop(&mut self) {
+        let mut open = self.clients.0.lock().unwrap();
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
 /// How long requests in progress may take to finish when the server stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// How long the server waits for cameras to acknowledge Stop when it stops. A camera
@@ -210,11 +253,15 @@ async fn serve(
     mut stopped: oneshot::Receiver<()>,
 ) {
     let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let clients = ClientConnections::default();
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
     let mut connections = tokio::task::JoinSet::new();
     let graceful = GracefulShutdown::new();
+    // Tells connections that have not started a request yet to close: unlike
+    // connections serving one, they are not worth waiting for.
+    let (stopping, stop_waiting) = tokio::sync::watch::channel(());
     loop {
         let permit = tokio::select! {
             permit = slots.clone().acquire_owned() => permit.expect("the semaphore is never closed"),
@@ -231,18 +278,41 @@ async fn serve(
             },
             _ = &mut stopped => break,
         };
+        let Some(client) = clients.open(remote.ip(), limits.max_connections_per_client) else {
+            // Closing it releases its slot.
+            continue;
+        };
+        let router = router.clone();
         // The client's address is used to throttle its failed logins.
-        let router = router.clone().layer(Extension(ConnectInfo(remote)));
-        let connection = graceful
-            .watch(http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(router)));
+        let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
+            request.extensions_mut().insert(ConnectInfo(remote));
+            router.clone().call(request)
+        });
+        let http = http.clone();
+        let watcher = graceful.watcher();
+        let mut stop_waiting = stop_waiting.clone();
         connections.spawn(async move {
-            let _ = connection.await;
-            drop(permit);
+            let _held = (permit, client);
+            // Close connections that never send a request sooner than hyper's
+            // header timeout would, which also covers later keep-alive requests.
+            let mut first = [0; 1];
+            tokio::select! {
+                peeked = tokio::time::timeout(limits.first_request_timeout, stream.peek(&mut first)) => {
+                    if !matches!(peeked, Ok(Ok(1..))) {
+                        return;
+                    }
+                }
+                _ = stop_waiting.changed() => return,
+            }
+            let _ = watcher
+                .watch(http.serve_connection(TokioIo::new(stream), service))
+                .await;
         });
         // Reap finished connections so the set does not grow without bound.
         while connections.try_join_next().is_some() {}
     }
     drop(listener);
+    let _ = stopping.send(());
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, graceful.shutdown()).await;
     connections.shutdown().await;
 }
@@ -936,6 +1006,7 @@ mod tests {
     #[test]
     fn slow_request_heads_are_disconnected() {
         let (server, port) = test_server(Limits {
+            first_request_timeout: Duration::from_millis(300),
             header_read_timeout: Duration::from_millis(300),
             ..LIMITS
         });
@@ -956,6 +1027,77 @@ mod tests {
         let _ = idle.read_to_end(&mut response);
         assert!(started.elapsed() < Duration::from_secs(4));
         drop(server);
+    }
+
+    #[test]
+    fn connections_must_start_a_request_sooner_than_they_must_finish_its_head() {
+        let (server, port) = test_server(Limits {
+            first_request_timeout: Duration::from_millis(200),
+            header_read_timeout: Duration::from_millis(1500),
+            ..LIMITS
+        });
+        let started = Instant::now();
+        let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = idle.read_to_end(&mut Vec::new());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // A request that has started gets the longer header timeout.
+        let started = Instant::now();
+        let mut slow = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        slow.write_all(b"GET /app.js HTTP/1.1\r\n").unwrap();
+        let _ = slow.read_to_end(&mut Vec::new());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(4));
+        drop(server);
+    }
+
+    #[test]
+    fn one_client_cannot_hold_every_connection() {
+        let (server, port) = test_server(Limits {
+            max_connections_per_client: 2,
+            ..LIMITS
+        });
+        let _first = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _second = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // A third connection from the same address is closed without an answer.
+        let mut third = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = third.write_all(authorized_get(port).as_bytes());
+        let mut response = Vec::new();
+        let _ = third.read_to_end(&mut response);
+        assert!(response.is_empty());
+        // Another address is still served.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+            let mut stream = socket
+                .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+                .await
+                .unwrap();
+            stream
+                .write_all(authorized_get(port).as_bytes())
+                .await
+                .unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            response
+        });
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // Stopping does not wait for connections that never sent a request.
+        let stopping = Instant::now();
+        drop(server);
+        assert!(stopping.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
