@@ -26,6 +26,8 @@ const EOS_FALLBACK: Duration = Duration::from_secs(5);
 /// media is a few hundred bytes, and a fraction of a second of video is not
 /// worth keeping.
 const MIN_RECORDING_BYTES: u64 = 4096;
+const NOTHING_RECORDED: &str =
+    "Nothing was recorded because no video or audio arrived from the camera.";
 /// How long to wait for the camera's other tracks after the first one starts.
 /// rtspsrc only reports "all tracks added" once every listed track has sent a
 /// packet, and many cameras list an audio track they never send.
@@ -151,7 +153,11 @@ fn drive(
         match commands.try_recv() {
             Ok(Command::Stop) | Err(TryRecvError::Disconnected) if stopping_since.is_none() => {
                 // Held tracks would also hold back EOS, so release them first.
-                gate.open();
+                // Without any track the muxer has nothing to finalize, and
+                // the pipeline would never start playing to pass EOS on.
+                if !gate.open() {
+                    return Err(NOTHING_RECORDED.into());
+                }
                 stopping_since = Some(Instant::now());
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) | Ok(_) => {}
@@ -295,7 +301,9 @@ fn build_pipeline(
     let weak_mux = mux.downgrade();
     let gate = Arc::new(TrackGate::new(settle));
     let all_added = Arc::clone(&gate);
-    source.connect_no_more_pads(move |_| all_added.open());
+    source.connect_no_more_pads(move |_| {
+        all_added.open();
+    });
     let added = Arc::clone(&gate);
     source.connect_pad_added(move |source, pad| {
         let Some(caps) = pad.current_caps() else {
@@ -380,8 +388,12 @@ impl TrackGate {
         }
     }
 
-    fn open(&self) {
-        Self::release(&mut self.state.lock().unwrap());
+    /// Opens the gate, so tracks that arrive from now on are discarded.
+    /// Returns whether any track arrived before, to be recorded.
+    fn open(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        Self::release(&mut state);
+        state.first_track.is_some()
     }
 
     fn open_if_settled(&self, now: Instant) {
@@ -744,6 +756,22 @@ mod tests {
         worker.join().unwrap();
         assert!(!path.exists(), "the empty recording was left behind");
         assert_eq!(validate_destination(&path), Ok(()));
+    }
+
+    #[test]
+    fn stop_before_any_track_ends_at_once_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = test_pipeline(&path, TRACK_SETTLE);
+        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        thread::sleep(Duration::from_millis(300));
+        commands.send(Command::Stop).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Failed(NOTHING_RECORDED.into()))
+        );
+        worker.join().unwrap();
+        assert!(!path.exists(), "the empty recording was left behind");
     }
 
     #[test]
