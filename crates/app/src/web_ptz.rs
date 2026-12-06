@@ -116,6 +116,21 @@ impl PtzLeases {
         Ok(())
     }
 
+    /// Stops every movement, including ones whose session is already gone. Commands
+    /// in progress finish first, because they hold their camera's slot.
+    pub async fn stop_all(&self) {
+        let slots: Vec<_> = self.cameras.lock().await.values().cloned().collect();
+        let mut stops = tokio::task::JoinSet::new();
+        for slot in slots {
+            stops.spawn(async move {
+                if let Some(movement) = slot.lock().await.take() {
+                    let _ = stop(movement).await;
+                }
+            });
+        }
+        stops.join_all().await;
+    }
+
     pub async fn stop_session(&self, session: &str) {
         let slots: Vec<_> = self.cameras.lock().await.values().cloned().collect();
         for slot in slots {
@@ -125,5 +140,27 @@ impl PtzLeases {
                 let _ = stop(movement).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_all_waits_for_commands_in_progress() {
+        let leases = PtzLeases::default();
+        let slot = leases.cameras.lock().await.entry(1).or_default().clone();
+        // A command in progress holds its camera's slot.
+        let command = slot.clone().lock_owned().await;
+        let started = Instant::now();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(command);
+        });
+        leases.stop_all().await;
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        release.await.unwrap();
+        assert!(slot.lock().await.is_none());
     }
 }

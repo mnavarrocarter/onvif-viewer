@@ -1425,7 +1425,17 @@ fn build_ui(app: &Application) {
     window.connect_close_request(move |_| {
         if let Some(library) = weak.upgrade() {
             library.shutting_down.set(true);
-            library.web.shutdown();
+            // Keep the application alive until the LAN viewer has stopped its
+            // browsers' pan/tilt movements.
+            let web_stopped = library.web.shutdown();
+            let hold = gtk::gio::Application::default().map(|app| app.hold());
+            glib::timeout_add_local(Duration::from_millis(100), move || {
+                let _hold = &hold;
+                match web_stopped.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    _ => glib::ControlFlow::Break,
+                }
+            });
             for tile in library.tiles.borrow().values() {
                 tile.ptz.shutdown();
                 tile.resume.set(false);
