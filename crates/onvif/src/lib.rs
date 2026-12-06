@@ -204,6 +204,44 @@ fn random_bytes(bytes: &mut [u8]) -> Result<(), Error> {
         .map_err(|_| error("Could not generate a secure authentication nonce"))
 }
 
+/// The parameters of the Digest challenge in a WWW-Authenticate value, which
+/// may follow other challenges such as `Basic realm="x", Digest realm=...`.
+fn digest_parameters(header: &str) -> Option<&str> {
+    // A challenge starts at the beginning or after a comma, outside quotes.
+    let mut boundary = true;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in header.char_indices() {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                quoted = true;
+                boundary = false;
+            }
+            ',' => boundary = true,
+            c if c.is_whitespace() => {}
+            _ => {
+                if boundary
+                    && let Some((scheme, parameters)) = header[i..].split_once(char::is_whitespace)
+                    && scheme.eq_ignore_ascii_case("Digest")
+                {
+                    return Some(parameters);
+                }
+                boundary = false;
+            }
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DigestAlgorithm {
     Md5,
@@ -234,10 +272,7 @@ impl DigestChallenge {
     }
 
     fn parse(header: &str) -> Option<Self> {
-        let (scheme, mut rest) = header.trim().split_once(char::is_whitespace)?;
-        if !scheme.eq_ignore_ascii_case("Digest") {
-            return None;
-        }
+        let mut rest = digest_parameters(header)?;
         let mut params = HashMap::new();
         loop {
             rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
@@ -289,6 +324,10 @@ impl DigestChallenge {
             Some(qop) if qop.split(',').any(|q| q.trim() == "auth") => true,
             Some(_) => return None,
         };
+        // The -sess hash includes a cnonce, which may only be sent with qop.
+        if session && !qop {
+            return None;
+        }
         Some(Self {
             realm: params.remove("realm")?,
             nonce: params.remove("nonce").filter(|n| !n.is_empty())?,
@@ -1907,6 +1946,33 @@ mod tests {
                 .is_none()
         );
         assert!(DigestChallenge::parse("Digest realm=\"a\"").is_none());
+        // The -sess hash needs a cnonce, which is only sent with qop.
+        assert!(
+            DigestChallenge::parse("Digest realm=\"a\", nonce=\"b\", algorithm=MD5-sess").is_none()
+        );
+        assert!(
+            DigestChallenge::parse(
+                "Digest realm=\"a\", nonce=\"b\", algorithm=SHA-256-sess, qop=\"auth\""
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn digest_challenges_are_found_after_other_schemes() {
+        let challenge = DigestChallenge::parse(
+            r#"Basic realm="x, Digest realm=fake", charset="UTF-8", Digest realm="camera", nonce="n", qop=auth"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (challenge.realm.as_str(), challenge.nonce.as_str()),
+            ("camera", "n")
+        );
+        let lower = DigestChallenge::parse(r#"  digest realm="r", nonce="m""#).unwrap();
+        assert_eq!(lower.nonce, "m");
+        // A quoted "Digest" is part of another challenge's value.
+        assert!(DigestChallenge::parse(r#"Basic realm="a, Digest realm=b, nonce=c""#).is_none());
+        assert!(DigestChallenge::parse(r#"Bearer realm="a", Basic realm="b""#).is_none());
     }
 
     #[test]
