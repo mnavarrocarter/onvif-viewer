@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0](https://github.com/mnavarrocarter/onvif-viewer/compare/v0.1.0...v0.2.0) (2026-12-06)
+
+
+### Features
+
+* **web:** harden the LAN viewer and add a listen address option ([#44](https://github.com/mnavarrocarter/onvif-viewer/issues/44)) ([09af332](https://github.com/mnavarrocarter/onvif-viewer/commit/09af3322dce970c754ba0fa78a65962cf205dfe6))
+
+
+### Bug Fixes
+
+* harden ONVIF connections and desktop pan/tilt ([#43](https://github.com/mnavarrocarter/onvif-viewer/issues/43)) ([93aba57](https://github.com/mnavarrocarter/onvif-viewer/commit/93aba577f82c7e7bbca6db7c4ab7a5176f44d8a7))
+* reconnect streams, start media at keyframes, idle hidden tiles ([#42](https://github.com/mnavarrocarter/onvif-viewer/issues/42)) ([fc66ffe](https://github.com/mnavarrocarter/onvif-viewer/commit/fc66ffea0b80c552479f7345a6b7139c9a59e54d))
+* **recording:** finalize, clean up and stop recordings reliably ([#41](https://github.com/mnavarrocarter/onvif-viewer/issues/41)) ([bd48d62](https://github.com/mnavarrocarter/onvif-viewer/commit/bd48d62e6a81ed67fa828c20d589cdff36860676))
+* **storage:** make keyring cleanup best-effort and harden the library ([#39](https://github.com/mnavarrocarter/onvif-viewer/issues/39)) ([eb43048](https://github.com/mnavarrocarter/onvif-viewer/commit/eb4304869f5c3ab465f3c95b4ea25a943ed05c05))
+
 ## 0.1.0 (2026-12-05)
 
 
