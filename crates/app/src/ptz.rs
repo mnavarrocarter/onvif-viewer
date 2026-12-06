@@ -717,7 +717,39 @@ mod tests {
     /// reports each action it answers. It drops the first `refuse`
     /// connections without answering, like a camera that is restarting.
     fn mock_camera(refuse: usize) -> (String, Receiver<String>) {
+        mock_camera_with(MockCamera {
+            refuse,
+            ..MockCamera::default()
+        })
+    }
+
+    struct MockCamera {
+        /// Connections dropped without an answer before the camera answers.
+        refuse: usize,
+        /// Whether the profile has a pan/tilt configuration.
+        pan_tilt: bool,
+        /// Whether movement requests get a fault instead of moving.
+        refuse_moves: bool,
+    }
+
+    impl Default for MockCamera {
+        fn default() -> Self {
+            Self {
+                refuse: 0,
+                pan_tilt: true,
+                refuse_moves: false,
+            }
+        }
+    }
+
+    fn mock_camera_with(camera: MockCamera) -> (String, Receiver<String>) {
         use std::io::{Read, Write};
+
+        let MockCamera {
+            refuse,
+            pan_tilt,
+            refuse_moves,
+        } = camera;
 
         const SCHEMA: &str = "http://www.onvif.org/ver10/schema";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -768,8 +800,12 @@ mod tests {
                 let body = match action.as_str() {
                     "GetDeviceInformation" => "<d:GetDeviceInformationResponse><d:Manufacturer>M</d:Manufacturer><d:Model>M</d:Model><d:FirmwareVersion>1</d:FirmwareVersion><d:SerialNumber>1</d:SerialNumber></d:GetDeviceInformationResponse>".to_owned(),
                     "GetServices" => "<d:GetServicesResponse><d:Service><d:Namespace>http://www.onvif.org/ver10/media/wsdl</d:Namespace><d:XAddr>/media</d:XAddr></d:Service><d:Service><d:Namespace>http://www.onvif.org/ver20/ptz/wsdl</d:Namespace><d:XAddr>/ptz</d:XAddr></d:Service></d:GetServicesResponse>".to_owned(),
-                    "GetProfiles" => "<m:GetProfilesResponse><m:Profiles token='profile'><t:Name>Main</t:Name><t:PTZConfiguration token='ptz'/></m:Profiles></m:GetProfilesResponse>".to_owned(),
+                    "GetProfiles" => format!(
+                        "<m:GetProfilesResponse><m:Profiles token='profile'><t:Name>Main</t:Name>{}</m:Profiles></m:GetProfilesResponse>",
+                        if pan_tilt { "<t:PTZConfiguration token='ptz'/>" } else { "" }
+                    ),
                     "GetConfigurationOptions" => "<p:GetConfigurationOptionsResponse><p:PTZConfigurationOptions><t:Spaces><t:ContinuousPanTiltVelocitySpace><t:URI>urn:space</t:URI><t:XRange><t:Min>-1</t:Min><t:Max>1</t:Max></t:XRange><t:YRange><t:Min>-1</t:Min><t:Max>1</t:Max></t:YRange></t:ContinuousPanTiltVelocitySpace></t:Spaces><t:PTZTimeout><t:Min>PT1S</t:Min><t:Max>PT10S</t:Max></t:PTZTimeout></p:PTZConfigurationOptions></p:GetConfigurationOptionsResponse>".to_owned(),
+                    "ContinuousMove" if refuse_moves => "<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>ter:ActionNotSupported</s:Value></s:Subcode></s:Code></s:Fault>".to_owned(),
                     "ContinuousMove" => "<p:ContinuousMoveResponse/>".to_owned(),
                     "Stop" => "<p:StopResponse/>".to_owned(),
                     // No clock: the client then uses its own.
@@ -898,5 +934,153 @@ mod tests {
         assert!(events.try_recv().is_err());
         request.send_modify(|request| request.shutdown = true);
         join_quickly(worker);
+    }
+
+    /// Asserts that the camera receives no request for a while.
+    fn expect_no_action(actions: &Receiver<String>) {
+        if let Ok(action) = actions.recv_timeout(Duration::from_millis(700)) {
+            panic!("unexpected {action} request");
+        }
+    }
+
+    #[test]
+    fn a_profile_without_pan_tilt_stays_off_until_the_target_changes() {
+        let (fixed, fixed_actions) = mock_camera_with(MockCamera {
+            pan_tilt: false,
+            ..MockCamera::default()
+        });
+        let mut first = target(fixed);
+        first.source.id = 0x5054_5a5f_4f46_4601;
+        let (request, events, worker) = spawn_worker(PtzRequest {
+            target: Some(first),
+            ..PtzRequest::default()
+        });
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(7, false)), "{event:?}");
+        wait_for_action(&fixed_actions, "GetProfiles");
+        // A held key does not reach the camera, nor reconnect to it.
+        request.send_modify(|request| request.direction = (0.5, 0.0));
+        expect_no_action(&fixed_actions);
+        assert!(events.try_recv().is_err());
+
+        // Another profile is checked again, and the held key moves it.
+        let (address, actions) = mock_camera(0);
+        let mut second = target(address);
+        second.source.id = 0x5054_5a5f_4f46_4602;
+        second.generation = 8;
+        request.send_modify(|request| request.target = Some(second));
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(8, true)), "{event:?}");
+        wait_for_action(&actions, "ContinuousMove");
+        request.send_modify(|request| request.shutdown = true);
+        wait_for_action(&actions, "Stop");
+        join_quickly(worker);
+    }
+
+    #[test]
+    fn a_refused_move_stops_the_camera_and_turns_pan_tilt_off() {
+        let (address, actions) = mock_camera_with(MockCamera {
+            refuse_moves: true,
+            ..MockCamera::default()
+        });
+        let mut target = target(address);
+        target.source.id = 0x5054_5a5f_5245_4655;
+        let camera_id = target.source.id;
+        let (request, events, worker) = spawn_worker(PtzRequest {
+            target: Some(target.clone()),
+            direction: (0.5, 0.5),
+            ..PtzRequest::default()
+        });
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(7, true)), "{event:?}");
+        wait_for_action(&actions, "ContinuousMove");
+        // The refused move may still have reached the camera.
+        wait_for_action(&actions, "Stop");
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let PtzEvent::Error(7, message) = event else {
+            panic!("expected an error, got {event:?}");
+        };
+        assert_eq!(message, "Camera does not support this ONVIF operation");
+        // The camera acknowledged the stop, so other viewers may move it.
+        crate::ptz_lease::Lease::acquire(camera_id)
+            .expect("the lease was kept")
+            .stopped();
+        // Pan and tilt stay off for this target, whatever the keys do.
+        request.send_modify(|request| request.direction = (-0.5, 0.0));
+        expect_no_action(&actions);
+        assert!(events.try_recv().is_err());
+
+        // Choosing the profile again checks it again.
+        target.generation = 8;
+        request.send_modify(|request| request.target = Some(target));
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(8, true)), "{event:?}");
+        request.send_modify(|request| request.shutdown = true);
+        join_quickly(worker);
+    }
+
+    #[test]
+    fn changing_the_target_stops_the_old_camera_first() {
+        let (old_address, old_actions) = mock_camera(0);
+        let mut old = target(old_address);
+        old.source.id = 0x5054_5a5f_4f4c_4401;
+        let old_id = old.source.id;
+        let (request, events, worker) = spawn_worker(PtzRequest {
+            target: Some(old),
+            direction: (0.0, 0.5),
+            ..PtzRequest::default()
+        });
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(7, true)), "{event:?}");
+        wait_for_action(&old_actions, "ContinuousMove");
+
+        let (new_address, new_actions) = mock_camera(0);
+        let mut new = target(new_address);
+        new.source.id = 0x5054_5a5f_4f4c_4402;
+        new.generation = 8;
+        request.send_modify(|request| request.target = Some(new));
+        wait_for_action(&old_actions, "Stop");
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(8, true)), "{event:?}");
+        // The old camera was released, and the held key moves the new one.
+        crate::ptz_lease::Lease::acquire(old_id)
+            .expect("the old camera's lease was kept")
+            .stopped();
+        wait_for_action(&new_actions, "ContinuousMove");
+        expect_no_more_movement(&old_actions);
+        request.send_modify(|request| request.shutdown = true);
+        wait_for_action(&new_actions, "Stop");
+        join_quickly(worker);
+    }
+
+    /// Asserts that a camera the worker left gets no further movement.
+    fn expect_no_more_movement(actions: &Receiver<String>) {
+        while let Ok(action) = actions.recv_timeout(Duration::from_millis(700)) {
+            assert_ne!(action, "ContinuousMove", "the old camera kept moving");
+        }
+    }
+
+    #[test]
+    fn dropping_the_control_stops_the_camera_and_ends_the_worker() {
+        let (address, actions) = mock_camera(0);
+        let mut target = target(address);
+        target.source.id = 0x5054_5a5f_4452_4f50;
+        let camera_id = target.source.id;
+        let (request, events, worker) = spawn_worker(PtzRequest {
+            target: Some(target),
+            direction: (-0.5, 0.0),
+            ..PtzRequest::default()
+        });
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, PtzEvent::Supported(7, true)), "{event:?}");
+        wait_for_action(&actions, "ContinuousMove");
+        // Moving renews the movement before the camera's timeout ends it.
+        wait_for_action(&actions, "ContinuousMove");
+        drop(request);
+        wait_for_action(&actions, "Stop");
+        join_quickly(worker);
+        crate::ptz_lease::Lease::acquire(camera_id)
+            .expect("the lease was kept after the worker ended")
+            .stopped();
     }
 }
