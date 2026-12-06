@@ -591,6 +591,10 @@ pub fn validate_destination(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "../../../test-support/rtsp_camera.rs"]
+mod rtsp_camera;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1258,5 +1262,59 @@ mod tests {
             stopped.elapsed()
         );
         assert!(!path.exists(), "the empty recording was left behind");
+    }
+
+    /// Records from `uri` through rtspsrc with the given settle period and
+    /// returns how long it took to start and the recorded tracks.
+    fn record_from_rtsp(uri: String, settle: Duration) -> (Duration, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let (pipeline, gate) = build_pipeline(
+            &Request {
+                uri,
+                username: String::new(),
+                password: String::new(),
+                destination: path.clone(),
+            },
+            settle,
+        )
+        .unwrap();
+        let started = Instant::now();
+        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(20)),
+            Ok(Event::Started)
+        );
+        let took = started.elapsed();
+        thread::sleep(Duration::from_millis(1500));
+        commands.send(Command::Stop).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(15)),
+            Ok(Event::Finished)
+        );
+        worker.join().unwrap();
+        assert!(has_seek_index(&path), "the recording was not finalized");
+        let mut tracks = played_tracks(&path);
+        tracks.sort();
+        (took, tracks)
+    }
+
+    #[test]
+    fn rtsp_camera_sending_every_track_starts_once_all_are_added() {
+        // Only rtspsrc reporting that every track was added can start this
+        // recording: the settle period would take an hour.
+        let (_, tracks) = record_from_rtsp(rtsp_camera::serve(true), Duration::from_secs(3600));
+        assert_eq!(tracks, ["audio_0", "video_0"]);
+    }
+
+    #[test]
+    fn rtsp_camera_with_a_silent_track_starts_after_the_settle_period() {
+        let settle = Duration::from_secs(1);
+        let (took, tracks) = record_from_rtsp(rtsp_camera::serve(false), settle);
+        assert!(
+            took >= settle,
+            "started after {took:?}, before the settle period"
+        );
+        assert_eq!(tracks, ["video_0"]);
     }
 }

@@ -1192,6 +1192,10 @@ impl Drop for Peer {
 }
 
 #[cfg(test)]
+#[path = "../../../test-support/rtsp_camera.rs"]
+mod rtsp_camera;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2194,6 +2198,60 @@ mod tests {
         second.expect_new_frame(
             Duration::from_secs(15),
             "the second viewer decoded no frames",
+        );
+    }
+
+    /// Opens the ingest of an RTSP camera through rtspsrc.
+    fn open_rtsp_camera(manager: &MediaManager, audio_sends: bool) -> Stream {
+        manager
+            .open(
+                "camera",
+                Request {
+                    uri: rtsp_camera::serve(audio_sends),
+                    username: String::new(),
+                    password: String::new(),
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn rtsp_camera_sending_every_track_reports_them_all_added() {
+        let manager = MediaManager::new(1, 1).unwrap();
+        let stream = open_rtsp_camera(&manager, true);
+        let deadline = Instant::now() + TIMEOUT;
+        let (lock, _) = &*stream.inner.tracks;
+        // Only rtspsrc's no-more-pads marks the tracks ready.
+        while !lock.lock().unwrap().ready {
+            stream.check().unwrap();
+            assert!(Instant::now() < deadline, "rtspsrc never added every track");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let tracks = lock.lock().unwrap();
+        assert!(tracks.video && tracks.audio && !tracks.unsupported_audio);
+        assert!(tracks.failed.is_none());
+    }
+
+    #[test]
+    fn rtsp_camera_with_a_silent_track_plays_after_the_settle_period() {
+        let manager = MediaManager::new(1, 1).unwrap();
+        let stream = open_rtsp_camera(&manager, false);
+        let receiver = Receiver::new("42e01f");
+        let _peer = receiver.connect(&stream);
+        {
+            let tracks = stream.inner.tracks.0.lock().unwrap();
+            assert!(tracks.video && !tracks.audio);
+            assert!(!tracks.ready, "rtspsrc added a track that never sent");
+            assert!(
+                tracks
+                    .first_track
+                    .is_some_and(|first| first.elapsed() >= TRACK_SETTLE),
+                "the viewer did not give the silent track time to arrive"
+            );
+        }
+        receiver.expect_new_frame(
+            Duration::from_secs(15),
+            "viewer of an RTSP camera with a silent track decoded no frames",
         );
     }
 }
