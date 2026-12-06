@@ -422,8 +422,17 @@ impl Ui {
         if let Some(dialog) = state.recording_dialog.take() {
             dialog.hide();
         }
-        if let Some(recorder) = &state.recording {
-            recorder.stop();
+        state.recording_starting = false;
+        state.recording_stopping = false;
+        if let Some(recorder) = state.recording.take() {
+            // The camera window is going away, so report a failure over the
+            // window it was opened from.
+            let parent = self
+                .window
+                .upgrade()
+                .and_then(|window| window.transient_for())
+                .map(|window| window.downgrade());
+            crate::finalize::finish_in_background(recorder, parent);
         }
         if let Some(cancel) = state.cancel.take() {
             let _ = cancel.send(true);
