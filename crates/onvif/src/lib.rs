@@ -143,8 +143,7 @@ impl Session {
             None => {
                 let mut nonce = [0u8; 20];
                 random_bytes(&mut nonce)?;
-                let created = (Utc::now() + self.clock_offset)
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let created = created(self.clock_offset);
                 let xml = envelope(body, &self.username, &self.password, &nonce, &created);
                 match exchange(&self.client, url, namespace, operation, xml, None).await? {
                     Reply::Body(text) => return Ok(text),
@@ -189,6 +188,14 @@ impl Session {
             }
         }
     }
+}
+
+/// The WS-Security Created time: the local clock moved to the camera's.
+fn created(clock_offset: TimeDelta) -> String {
+    Utc::now()
+        .checked_add_signed(clock_offset)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 fn random_bytes(bytes: &mut [u8]) -> Result<(), Error> {
@@ -961,7 +968,11 @@ fn parse_camera_time(xml: &str) -> Option<chrono::DateTime<Utc>> {
     }
     let date = child(utc, "Date")?;
     let time = child(utc, "Time")?;
-    let year = i32::try_from(number(date, "Year")?).ok()?;
+    // The answer needs no login, so it may come from anyone on the path.
+    // Accept only plausible clocks rather than offsets of millennia.
+    let year = i32::try_from(number(date, "Year")?)
+        .ok()
+        .filter(|year| (2000..=2100).contains(year))?;
     let date = NaiveDate::from_ymd_opt(year, number(date, "Month")?, number(date, "Day")?)?;
     let time = date.and_hms_opt(
         number(time, "Hour")?,
@@ -1705,6 +1716,32 @@ mod tests {
         assert_eq!(parse_camera_time(&local_only), None);
         let invalid = time_reply(time).body.replace(">29<", ">30<");
         assert_eq!(parse_camera_time(&invalid), None);
+        // An unauthenticated answer must not move the clock by millennia.
+        for year in ["262142", "1999", "2101", "-5"] {
+            let hostile = time_reply(time)
+                .body
+                .replace(">2024<", &format!(">{year}<"));
+            assert_eq!(parse_camera_time(&hostile), None, "{year}");
+        }
+        let edge = time_reply(time)
+            .body
+            .replace(">2024<", ">2100<")
+            // 2100 is not a leap year.
+            .replace(">29<", ">28<");
+        assert!(parse_camera_time(&edge).is_some());
+    }
+
+    #[test]
+    fn timestamps_survive_any_clock_offset() {
+        let now = Utc::now();
+        for offset in [TimeDelta::MAX, TimeDelta::MIN] {
+            let created = chrono::DateTime::parse_from_rfc3339(&created(offset)).unwrap();
+            assert!((created.with_timezone(&Utc) - now).abs() < TimeDelta::seconds(5));
+        }
+        let ahead = chrono::DateTime::parse_from_rfc3339(&created(TimeDelta::hours(1))).unwrap();
+        assert!(
+            (ahead.with_timezone(&Utc) - now - TimeDelta::hours(1)).abs() < TimeDelta::seconds(5)
+        );
     }
 
     #[tokio::test]
