@@ -181,6 +181,7 @@ function cameraTile(camera) {
   window.addEventListener('keyup', keyup);
   window.addEventListener('blur', blur);
 
+  // `keepalive` means the page is going away.
   function stop(keepalive = false) {
     ++generation;
     const session = current;
@@ -190,8 +191,12 @@ function cameraTile(camera) {
     if (session) {
       clearInterval(session.heartbeat);
       session.pc.close();
-      if (session.id) {
-        session.ptzQueue.then(() => deleteSession(session.id, keepalive)).catch(error => {
+      if (session.id && keepalive) {
+        // Send this now: behind queued pan/tilt requests it might never be sent,
+        // and the session would hold a viewer slot until it expires.
+        deleteSession(session.id, true).catch(() => {});
+      } else if (session.id) {
+        session.ptzQueue.then(() => deleteSession(session.id)).catch(error => {
           if (!disposed) setStatus(`Stopping session: ${error.message}`, true);
         });
       }
@@ -307,4 +312,6 @@ window.addEventListener('pagehide', () => {
   for (const tile of tiles) tile.dispose(true);
   tiles = [];
 });
+// A page restored from the back/forward cache has no tiles left: load them again.
+window.addEventListener('pageshow', event => { if (event.persisted) loadCameras(); });
 loadCameras();
