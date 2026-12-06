@@ -11,7 +11,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gstreamer = "0.25"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"] }
-keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 onvif = { path = "../onvif" }
 recording = { path = "../recording" }
 rusqlite = "0.37"

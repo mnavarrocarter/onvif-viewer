@@ -8,7 +8,7 @@ A native Linux desktop application for viewing ONVIF cameras with GTK4, libadwai
 
 ## Requirements
 
-Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, and GStreamer development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
+Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, GStreamer, SQLite and D-Bus (`libdbus-1`) development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
 
 ## Continuous integration
 
@@ -32,7 +32,7 @@ The release workflow then builds the application on GitHub-hosted Ubuntu 24.04 r
 - `onvif-viewer-<tag>-aarch64-unknown-linux-gnu.tar.gz`
 - a `.sha256` checksum file for each archive
 
-Each archive holds the `onvif-viewer` binary and this README. The binary links dynamically to the system's GTK4, libadwaita, GStreamer, SQLite and glibc. It needs a distribution at least as new as Ubuntu 24.04 (glibc 2.39), with the runtime libraries and GStreamer plugins listed under [Requirements](#requirements) and a Secret Service keyring. To rebuild the binaries of an existing release, run the **Release** workflow manually with its tag.
+Each archive holds the `onvif-viewer` binary and this README. The binary links dynamically to the system's GTK4, libadwaita, GStreamer, SQLite, libdbus and glibc. It needs a distribution at least as new as Ubuntu 24.04 (glibc 2.39), with the runtime libraries and GStreamer plugins listed under [Requirements](#requirements) and a Secret Service keyring. To rebuild the binaries of an existing release, run the **Release** workflow manually with its tag.
 
 Release pull requests opened with the default `GITHUB_TOKEN` don't trigger other workflows, so their checks don't run. To have them run, add a `RELEASE_PLEASE_TOKEN` repository secret: a fine-grained personal access token or GitHub App token with contents and pull-requests write access. Without that secret, the repository's Actions settings must allow GitHub Actions to create pull requests.
 
