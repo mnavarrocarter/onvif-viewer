@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var model = LibraryModel()
     @State private var adding = false
+    @State private var playing: Camera?
 
     var body: some View {
         content
@@ -12,7 +13,7 @@ struct ContentView: View {
                 // Shown only when the library has cameras; the empty page has
                 // its own button.
                 ToolbarItem(placement: .primaryAction) {
-                    if !model.cameras.isEmpty {
+                    if !model.cameras.isEmpty && playing == nil {
                         Button("Add Camera", systemImage: "plus") { adding = true }
                             .disabled(model.phase != .loaded)
                     }
@@ -46,7 +47,14 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
             }
         case .loaded:
-            CameraListView(cameras: model.cameras)
+            if let camera = playing {
+                PlayerView(
+                    model: PlayerModel(camera: camera) { try await model.streamConfig(for: camera) },
+                    onClose: { playing = nil })
+                    .id(camera.id)
+            } else {
+                CameraListView(cameras: model.cameras) { playing = $0 }
+            }
         }
     }
 }
