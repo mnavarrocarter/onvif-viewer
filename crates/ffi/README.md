@@ -189,7 +189,8 @@ Rules for stream sessions:
   and `viewer_stream_free` (which also stops, if needed) is safe. Never call
   either from a callback of the same session: stop refuses with
   `VIEWER_STATUS_INVALID_ARGUMENT`, and free detaches the session without a
-  `stopped` event.
+  `stopped` event. A callback must not wait for the thread that calls stop, such as by
+  dispatching synchronously to a UI thread that is inside `viewer_stream_stop`.
 - **Memory.** Every pointer in a callback, and the bytes behind it, is valid
   only until the callback returns; copy what you keep. The strings you pass
   to `viewer_stream_start` are copied.

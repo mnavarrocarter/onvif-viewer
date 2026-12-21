@@ -13,7 +13,8 @@
 //!   concurrently with another callback of the same session. Sessions are
 //!   independent of each other and of the thread that calls into the library.
 //! * Callbacks must return promptly: while one runs, the session reads nothing
-//!   and `viewer_stream_stop` waits for it. Hand frames to a queue or a
+//!   and `viewer_stream_stop` waits for it. A callback must therefore never
+//!   wait for the thread that calls `viewer_stream_stop`. Hand frames to a queue or a
 //!   decoder rather than doing slow work inside.
 //! * `viewer_stream_stop` is synchronous. When it returns, the session thread
 //!   has ended and **no callback of that session runs again**. The last
@@ -524,6 +525,11 @@ fn run(runtime: tokio::runtime::Runtime, job: Job, shared: Arc<Shared>) {
     }
     // Nothing of the session is left that could call back after this.
     sink.status(ViewerStreamState::Stopped, 0, Duration::ZERO, None);
+    // A host name lookup that `stop` cancelled may still be running on the
+    // runtime's blocking pool, for as long as the resolver takes. Dropping the
+    // runtime would wait for it, and `stop` waits for this thread. The lookup
+    // finishes on its own and calls nothing.
+    runtime.shutdown_background();
 }
 
 /// Reads an optional NUL-terminated UTF-8 string argument.
@@ -596,8 +602,8 @@ pub unsafe extern "C" fn viewer_stream_start(
             )
         };
         let url = url.unwrap_or_default();
-        let valid = url::Url::parse(&url)
-            .is_ok_and(|url| matches!(url.scheme(), "rtsp" | "rtsps") && url.host().is_some());
+        let valid =
+            url::Url::parse(&url).is_ok_and(|url| url.scheme() == "rtsp" && url.host().is_some());
         if !valid {
             return Err(Failure(
                 ViewerStatus::InvalidArgument,
@@ -659,9 +665,11 @@ pub unsafe extern "C" fn viewer_stream_start(
 /// already ended on its own, in which case it was delivered earlier).
 /// Stopping a session that has stopped is not an error.
 ///
-/// This may take a moment: it waits for a running callback to return and for
-/// the camera to be told the session is over, for at most about half a
-/// second.
+/// This may take a moment: it waits for a running callback to return, and
+/// for the camera to be told the session is over, for at most about half a
+/// second. It does not wait for a host name lookup in progress. Do not call it
+/// from a thread a callback is waiting on, such as a UI thread that a callback
+/// dispatches to synchronously.
 ///
 /// Fails with `VIEWER_STATUS_INVALID_ARGUMENT`, changing nothing, when called
 /// from a callback of the same session.

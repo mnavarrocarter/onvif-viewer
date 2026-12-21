@@ -593,9 +593,11 @@ ViewerStatus viewer_stream_start(const ViewerStreamConfig *config,
 // already ended on its own, in which case it was delivered earlier).
 // Stopping a session that has stopped is not an error.
 //
-// This may take a moment: it waits for a running callback to return and for
-// the camera to be told the session is over, for at most about half a
-// second.
+// This may take a moment: it waits for a running callback to return, and
+// for the camera to be told the session is over, for at most about half a
+// second. It does not wait for a host name lookup in progress. Do not call it
+// from a thread a callback is waiting on, such as a UI thread that a callback
+// dispatches to synchronously.
 //
 // Fails with `VIEWER_STATUS_INVALID_ARGUMENT`, changing nothing, when called
 // from a callback of the same session.

@@ -680,7 +680,13 @@ fn bad_arguments_are_reported_and_nothing_is_started() {
         ViewerStatus::NullPointer
     );
 
-    for bad in [c"http://127.0.0.1/x", c"not a url", c"rtsp://", c"\xff\xfe"] {
+    for bad in [
+        c"http://127.0.0.1/x",
+        c"rtsps://127.0.0.1/x",
+        c"not a url",
+        c"rtsp://",
+        c"\xff\xfe",
+    ] {
         let config = url(bad);
         out = ptr::dangling_mut();
         assert_eq!(
