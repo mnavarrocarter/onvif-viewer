@@ -39,6 +39,22 @@ final class VideoRenderer: @unchecked Sendable {
         if changed { handler?() }
     }
 
+    private let latestLock = NSLock()
+    private var latest: CVPixelBuffer?
+
+    /// The last picture shown, for a snapshot; nil while nothing is shown.
+    var latestPicture: CVPixelBuffer? {
+        latestLock.lock()
+        defer { latestLock.unlock() }
+        return latest
+    }
+
+    private func setLatest(_ buffer: CVPixelBuffer?) {
+        latestLock.lock()
+        latest = buffer
+        latestLock.unlock()
+    }
+
     init() {
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = NSColor.black.cgColor
@@ -49,9 +65,10 @@ final class VideoRenderer: @unchecked Sendable {
     /// so a picture of a session that was detached can never appear after the
     /// clear that follows the detach.
     func show(_ pixelBuffer: CVPixelBuffer, isCurrent: @escaping @Sendable () -> Bool) {
-        queue.async { [layer] in
+        queue.async { [layer, weak self] in
             guard isCurrent() else { return }
-            self.updateSize(CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer)))
+            self?.updateSize(CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer)))
+            self?.setLatest(pixelBuffer)
             if layer.status == .failed { layer.flush() }
             var format: CMVideoFormatDescription?
             guard CMVideoFormatDescriptionCreateForImageBuffer(
@@ -77,9 +94,10 @@ final class VideoRenderer: @unchecked Sendable {
 
     /// Drops the picture, so the view is blank apart from the status text.
     func clear() {
-        queue.async { [layer] in
+        queue.async { [layer, weak self] in
+            self?.setLatest(nil)
             layer.flushAndRemoveImage()
-            self.updateSize(nil)
+            self?.updateSize(nil)
         }
     }
 }

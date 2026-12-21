@@ -80,6 +80,19 @@ struct ContentView: View {
         .background(WindowVisibility(onChange: { grid.setWindowVisible($0) }, onClose: { grid.closeAll() }))
         .background(WindowActivity { grid.windowActiveChanged($0) })
         .sheet(isPresented: $adding) { AddCameraSheet(model: model) }
+        .alert(
+            "Stop recording?",
+            isPresented: Binding(get: { grid.pendingLeave != nil }, set: { if !$0 { grid.pendingLeave = nil } }),
+            presenting: grid.pendingLeave
+        ) { pending in
+            Button("Stop Recording and Leave", role: .destructive) {
+                grid.pendingLeave = nil
+                pending.proceed()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Leaving stops the recording and saves the file.")
+        }
         .task {
             grid.makeConfig = { [model] camera in try await model.streamConfig(for: camera) }
             grid.openPtz = { [model] camera, profile, onEvent in
@@ -107,11 +120,11 @@ struct ContentView: View {
             grid: grid, cameras: model.cameras,
             activateAll: {
                 grid.showGrid()
-                sidebar.activated()
+                if grid.pendingLeave == nil { sidebar.activated() }
             },
             activate: { camera in
                 grid.expand(camera.id)
-                sidebar.activated()
+                if grid.pendingLeave == nil { sidebar.activated() }
             })
     }
 

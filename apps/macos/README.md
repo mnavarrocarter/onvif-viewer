@@ -119,3 +119,36 @@ camera, and the tests `LiveStreamTests` and `StreamResolverCameraTests` run agai
 local RTSP server or fake ONVIF camera when `ONVIF_VIEWER_TEST_RTSP_URL` or
 `ONVIF_VIEWER_TEST_ONVIF_ADDRESS` is set (with `xcodebuild`, prefix the variable with
 `TEST_RUNNER_`). They are skipped otherwise.
+
+## Snapshots and recording
+
+Each tile and the expanded view has a Take Snapshot and a Record button
+(`docs/ui-spec/tiles-and-states.md`, "Snapshots" and "Recording"). The logic lives in
+`SurfaceCapture.swift` (one per surface), with the pure parts in `CaptureState.swift`
+(recording and snapshot phases, recorder events) and `CaptureNaming.swift`.
+
+- **Snapshot.** Enabled only while the surface is live and no snapshot is in progress.
+  The renderer keeps the last decoded `CVPixelBuffer`; `SnapshotEncoder.swift` turns it into
+  a JPEG (sRGB, quality 0.9) at the stream's own resolution, off the main thread. A
+  `Save Snapshot` panel (starting in Pictures) suggests
+  `<camera>-snapshot-<yyyy-MM-dd_HH-mm-ss.SSS>.jpg`, the GTK app's naming. The snapshot is
+  cancelled, panel included, when the stream stops, reconnects or the surface closes. A
+  panel the user cancels is silent.
+- **Recording.** A `Save Recording` panel (starting in Movies) suggests
+  `<camera>-recording-<timestamp>.mkv`. The recording has its **own connection** to the
+  camera (`RecordingSession.swift`: a `ViewerStream` with no decoder plus
+  `viewer_stream_start_recording`), so it goes on while the tile stops, pauses or hides
+  behind the expanded view, as the spec asks; the core remuxes without transcoding. A file
+  the user agreed to replace in the panel is moved to the Trash first, because the core never
+  overwrites. Failures show `Could not record camera feed`.
+- **Closing.** Leaving the expanded view while it records asks `Stop recording?`; the tile
+  and expanded view finalize their recording in the background when removed, when the
+  Loading page shows and when the window closes. A saved camera change hands the surface's
+  capture to its replacement, so a recording is not interrupted. Quitting waits for every
+  recording to be finalized (`AppDelegate.swift`, `RecordingRegistry`).
+- **Marker.** A red dot beside the camera name and in the sidebar row while a recording is
+  starting, running or saving.
+
+Manual check without a camera: run a local RTSP server (mediamtx), publish with ffmpeg, and
+set `ONVIF_VIEWER_TEST_RTSP_URL` (and optionally `ONVIF_VIEWER_TEST_RECORDING_PATH`) for
+`RecordingSessionTests.testRecordsARealSource`.
