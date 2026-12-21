@@ -5,7 +5,7 @@ use adw::prelude::*;
 use adw::{glib, gtk};
 use tokio::sync::{oneshot, watch};
 
-use crate::storage::Source;
+use viewer_core::storage::Source;
 
 struct Settings {
     window: adw::Window,

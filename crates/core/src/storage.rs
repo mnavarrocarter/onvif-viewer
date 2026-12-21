@@ -8,10 +8,8 @@ use std::{
     time::Duration,
 };
 
+use crate::secrets::SecretStore;
 use rusqlite::{Connection, OptionalExtension, params};
-use viewer_core::secrets::SecretStore;
-
-use crate::keyring_secrets::KeyringSecrets;
 
 #[derive(Clone)]
 pub struct Source {
@@ -69,13 +67,12 @@ pub trait SourceStore {
     fn remove(&mut self, id: u64) -> Result<(), StorageError>;
 }
 
-#[cfg(test)]
+/// A camera store that keeps cameras in memory, for tests.
 #[derive(Default)]
 pub struct MemoryStore {
     sources: Vec<Source>,
 }
 
-#[cfg(test)]
 impl SourceStore for MemoryStore {
     fn list(&self) -> Result<Vec<Source>, StorageError> {
         Ok(self.sources.clone())
@@ -124,7 +121,8 @@ pub struct PersistentStore {
 }
 
 impl PersistentStore {
-    pub fn open() -> Result<Self, StorageError> {
+    /// Opens the library in the user's data directory, keeping passwords in `secrets`.
+    pub fn open(secrets: Box<dyn SecretStore>) -> Result<Self, StorageError> {
         let base = match std::env::var_os("XDG_DATA_HOME").filter(|p| Path::new(p).is_absolute()) {
             Some(path) => PathBuf::from(path),
             None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| {
@@ -132,7 +130,7 @@ impl PersistentStore {
             })?)
             .join(".local/share"),
         };
-        Self::open_at(&base.join("onvif-viewer"), Box::new(KeyringSecrets))
+        Self::open_at(&base.join("onvif-viewer"), secrets)
     }
 
     fn open_at(dir: &Path, secrets: Box<dyn SecretStore>) -> Result<Self, StorageError> {
@@ -494,11 +492,11 @@ impl SourceStore for PersistentStore {
 mod tests {
     use super::PersistentStore;
     use super::{MemoryStore, Source, SourceStore};
+    use crate::secrets::{SecretError, SecretStore};
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
     };
-    use viewer_core::secrets::{SecretError, SecretStore};
 
     #[derive(Default)]
     struct FakeState {

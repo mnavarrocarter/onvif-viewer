@@ -1,11 +1,11 @@
 //! Serializes listener reconfiguration away from GTK and owns its shutdown.
 use crate::{
-    storage::Source,
     web_config::{self, Config},
     web_server,
 };
 use std::sync::{Arc, RwLock, mpsc};
 use tokio::sync::oneshot;
+use viewer_core::storage::Source;
 
 type Reply = oneshot::Sender<Result<(), String>>;
 /// The answer to a command, awaited on the main loop.

@@ -1,6 +1,5 @@
 //! HTTP and signaling run off the GTK thread. Camera data is copied at refresh.
 use crate::{
-    storage::Source,
     web_config::Config,
     web_ptz::PtzLeases,
     web_security::{self, Login},
@@ -28,6 +27,7 @@ use std::{
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot};
 use tower_service::Service as _;
+use viewer_core::storage::Source;
 
 type Sources = Arc<RwLock<Vec<Source>>>;
 fn same_web_source(a: &Source, b: &Source) -> bool {

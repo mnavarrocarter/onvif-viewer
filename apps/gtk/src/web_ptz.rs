@@ -1,11 +1,11 @@
 //! Browser PTZ leases. A camera has at most one browser owner at a time.
-use crate::storage::Source;
 use std::{
     collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+use viewer_core::storage::Source;
 
 const LEASE: Duration = Duration::from_millis(1500);
 

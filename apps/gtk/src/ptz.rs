@@ -6,7 +6,7 @@ use adw::prelude::*;
 use adw::{glib, gtk};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::storage::Source;
+use viewer_core::storage::Source;
 
 const PTZ_RENEW_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the worker waits for a stop when it leaves a camera. The camera

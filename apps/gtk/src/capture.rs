@@ -12,7 +12,7 @@ use gstreamer as gst;
 use tokio::sync::oneshot;
 
 use crate::recorder::Recorder;
-use crate::storage::Source;
+use viewer_core::storage::Source;
 
 /// The stream that is playing, which snapshots and recordings capture.
 struct Stream {
