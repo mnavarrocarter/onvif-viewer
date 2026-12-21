@@ -8,12 +8,12 @@ A **feed window** is a separate, non-modal window showing one camera. The expand
 
 - A feed window belongs to the main window as its parent and is destroyed with it. It is not modal, so the main window stays usable.
 - Several feed windows can be open for one camera, and for several cameras.
-- It connects to the camera as soon as it opens. It plays the camera's selected profile and starts unmuted at full volume.
-- While at least one expanded view or feed window of a camera is open, the camera's tile does not stream and its Play button is disabled. When the last one closes the tile resumes if it was playing before they opened. See [stream rules](window-and-navigation.md#rules).
+- It connects to the camera as soon as it opens (the expanded view does too). It plays the camera's selected profile and starts unmuted at full volume.
+- While at least one feed window of a camera is open (**New**: or its expanded view), the camera's tile does not stream and its Play button is disabled. When the last one closes the tile resumes if it was playing before they opened. See [stream rules](window-and-navigation.md#rules).
 - Closing the window stops its stream, finalizes its recording in the background, stops pan/tilt and drops the window's zoom state.
 - Removing the camera or closing the main window closes its feed windows. The Loading page (startup or Retry) only shows while no view is open. A reload after a failed change is silent: views of cameras that still exist stay open and switch if the camera differs; views of removed cameras close.
 
-**New.** Feed windows are opened from the expanded view's **Open in New Window** and the tile's `Open in Window` menu item (a plain click on a tile now opens the expanded view). Opening a feed window while the camera is expanded leaves the expanded view first.
+**New.** Feed windows are opened from the expanded view's **Open in New Window** and the tile's `Open in Window` menu item (a plain click on a tile now opens the expanded view). Opening a feed window while the camera is expanded opens the feed window and then leaves the expanded view (see the order rule in [window-and-navigation.md](window-and-navigation.md#rules)).
 
 ## Title bar
 

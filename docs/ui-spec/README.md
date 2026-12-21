@@ -18,7 +18,7 @@ It is part of the migration tracked in [#47](https://github.com/mnavarrocarter/o
 - **MUST**, **SHOULD** and **MAY** have their RFC 2119 meaning. A frontend that breaks a MUST is wrong; a SHOULD needs a documented reason to skip.
 - Text with no label describes current behaviour, like text marked **Current**. Text marked **Current** describes what the GTK app (`apps/gtk`) does today. Every frontend MUST match it, including the GTK app after the redesign, unless a **New** item replaces it.
 - Text marked **New** is target behaviour that does not exist yet (sidebar, expanded view, digital zoom, a few state additions). Where a New item changes Current behaviour, it says so under **Changes from today**.
-- Strings in `code font` are the exact status and tooltip texts the GTK app uses today. Native apps MUST use the same wording for status text (translations aside) so support and documentation stay uniform. Icon and tooltip wording for new controls is given where it matters.
+- Strings in `code font` are the exact status and tooltip texts the GTK app uses today, or, where the text is marked New, the texts new controls must use. Native apps MUST use the same wording for status text (translations aside) so support and documentation stay uniform. Icon and tooltip wording for new controls is given where it matters.
 - Sizes are in logical pixels (points on macOS, device-independent pixels on Windows, GTK logical pixels on Linux).
 - "The core" means the shared Rust crates. Frontends MUST NOT reimplement what the core provides (ONVIF calls, RTSP, recording remux). They own presentation, input handling and the per-view state defined here. Several rules below (reconnect backoff, PTZ lease and renewal, the hidden-tile grace period, grid layout math) are specified here as exact behaviour but today live in the GTK app, not in the shared crates. Until they move into the core, every frontend MUST reproduce them exactly as written.
 
@@ -46,7 +46,10 @@ Every New item that replaces current GTK behaviour, in one place:
 | Header: Add Camera and menu only; no sidebar | Sidebar toggle in the header, sidebar with All Cameras and one row per camera, `F9` |
 | The PTZ toggle is disabled for cameras without pan/tilt, after a refused move and while the link reconnects, and turns off on those events | The toggle stays enabled; only arrow-key capture is withheld in those states; the events no longer turn it off |
 | No digital zoom | Wheel, `+`, `-`, `0`, drag and pinch zoom the picture while the PTZ toggle is on |
-| Profile menu heading `Camera Window Profile` only | Adds `Open in Window`; the profile applies to the expanded view and feed windows; tiles get an `Expand` button |
+| Profile menu and its tooltip read `Camera Window Profile` | Renamed `Camera View Profile`, adds `Open in Window`; the profile applies to the expanded view and feed windows; tiles get an `Expand` button |
+| A click on a tile has no movement threshold; tiles cannot be opened from the keyboard | A drag over 4 is not a click; `Enter`/`Space` on a focused tile open it |
+| The PTZ toggle turns off when focus leaves the grid (header buttons included); feed windows only on window deactivation | Focus rules in [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md#deactivation): header buttons, sliders, `F9` and Full Screen do not turn it off; moving focus to the sidebar does; every tile's toggle turns off when the Grid page is hidden |
+| Any saved camera change turns the tile's PTZ toggle off and reconfigures it | Unchanged; zoom resets only when the tile's stream reconnects |
 | Tile snapshots are not cancelled when the stream stops | They are cancelled like in feed windows |
 | Recording is shown only by the record button | A red recording dot is also shown beside the name and in the sidebar row |
 | Tiles count as in view whenever the grid exists | Tiles count as hidden while the expanded view covers the grid |

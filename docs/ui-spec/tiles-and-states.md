@@ -8,7 +8,7 @@ A tile is one camera's preview in the grid. This file also defines the stream st
 
 1. The video, aspect-fit (letterboxed, never stretched or cropped) in a tile of the camera's aspect ratio.
 2. A status label centred over the video (see [states](#states)); hidden while the tile is live.
-3. The camera name at the top left, over the video, ellipsized at the end.
+3. The camera name at the top left, over the video, ellipsized at the end. **New:** a red recording dot before the name while recording (see [recording marker](#recording)), and, at the top right, the [zoom badge](ptz-and-digital-zoom.md#zoom-indicator) while zoomed.
 4. A control row along the bottom, always visible, left to right:
 
 | Control | Tooltip | Behaviour |
@@ -61,12 +61,13 @@ A new tile starts **stopped**. Nothing plays until the user presses Play (this s
 
 | From | Event | To |
 | --- | --- | --- |
-| stopped, error | User presses Play | connecting (backoff reset) |
+| stopped, error | User presses Play (tile) | connecting (backoff reset) |
+| error, reconnecting | User presses Retry (feed window, expanded view) | connecting (backoff reset) |
 | connecting | Camera connection and player started | live |
 | connecting | Connection failed, or the stream URI or start failed in a way that may pass | reconnecting |
 | connecting | Start failed in a way retrying cannot fix (decoder, sink or plugin unavailable; the connection worker cannot start) | error |
 | live | Stream ends (EOS) or the player reports an error | reconnecting, with reason `The stream ended or could not be played.` |
-| reconnecting | The delay passes and the tile is visible | connecting |
+| reconnecting | The delay passes and, for a tile, it is visible (views have no visibility gate) | connecting |
 | reconnecting | User presses Stop | stopped |
 | any playing state | User presses Stop | stopped |
 | live, reconnecting, connecting | Tile hidden ≥ 10 s and not audible | paused out of view (stream closed) |
@@ -135,4 +136,4 @@ The button is tinted red in starting, recording and saving.
 
 ## Re-reading the whole picture
 
-For reviewers: a tile for one camera can be, at once, in one stream state, one recording state, with its PTZ toggle on or off and its zoom at some value. These axes are independent except where this spec ties them: the PTZ toggle turns off on stop-like events (see [deactivation](ptz-and-digital-zoom.md#deactivation)); zoom survives them (see [reset](ptz-and-digital-zoom.md#reset)); recording survives stream state changes but not surface close.
+For reviewers: a tile for one camera can be, at once, in one stream state, one recording state, with its PTZ toggle on or off and its zoom at some value. These axes are independent except where this spec ties them: the PTZ toggle turns off only for the events in its [deactivation](ptz-and-digital-zoom.md#deactivation) list (stopping, pausing or reconnecting the stream is not one of them); zoom resets only for the events in its [reset](ptz-and-digital-zoom.md#reset) list; recording survives stream state changes but not surface close.

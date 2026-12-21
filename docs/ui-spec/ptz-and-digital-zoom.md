@@ -41,9 +41,9 @@ The toggle is off when a surface is created. Its state is not persisted.
 The toggle turns **off** (and any pan/tilt movement stops at once) when:
 
 1. The window that holds the surface stops being the active window.
-2. The keyboard focus leaves the surface's input area: a popover, menu, dialog or text field takes focus; or, on the main window, the focus moves to the sidebar. The input area is the surface's video and its toolbar buttons. Clicking the video, moving focus between toolbar buttons or onto a slider, using a header-bar button, `F9` and the Full Screen toggle do not count as leaving. (A slider with focus keeps the toggle on but suspends key capture, see below.)
+2. The keyboard focus leaves the surface's input area: a popover, menu, dialog or text field takes focus; or, on the main window, the focus moves to the sidebar. The input area is the surface's video and its toolbar buttons. (**New**: today the toggle also turns off when focus moves anywhere outside the grid, header buttons included, and feed windows have no focus rule, only window deactivation.) Clicking the video, moving focus between toolbar buttons or onto a slider, using a header-bar button, `F9` and the Full Screen toggle do not count as leaving. (A slider with focus keeps the toggle on but suspends key capture, see below.)
 3. Another tile's toggle turns on, or the Grid page is hidden (this turns off every tile's toggle).
-4. The camera is removed, or edited so that its configuration differs from before.
+4. The camera is removed, or any saved change to it differs from before (rename included; the tile's control is reconfigured). The zoom is not reset by this unless the stream also reconnects (rule 2 of [Reset](#reset)).
 5. Any expanded view or feed window opens (every tile's toggle turns off, not only its camera's). The new view's own toggle starts off.
 6. The surface changes profile, or leaves/closes.
 7. The user turns it off.
@@ -100,16 +100,16 @@ All zoom inputs require the toggle on, except `Reset Zoom`.
 | `-` / numpad `-` | Zoom out around the centre of the visible rectangle |
 | `0` / numpad `0` | Reset: `z = 1`, centre `(0.5, 0.5)` |
 | Primary-button drag over the video (while `z > 1`) | Pan the picture |
-| Pinch (trackpad, touch), if the platform reports it | Zoom around the pinch centre, factor from the gesture |
+| Pinch (trackpad, touch), if the platform reports it | Zoom around the pinch centre by the gesture's scale factor; the 1–8 clamp and the 1.05 snap apply |
 | Click on the zoom indicator | Reset (also works with the toggle off) |
 
-Natural-scroll settings are the user's: "up" is the direction the platform reports as "scroll up" after its own inversion rules, as for any other scroll view.
+Wheel input with a modifier key held (Ctrl, Alt, Cmd) and horizontal scrolling are ignored by zoom and pass through. The wheel over the zoom badge acts on the picture. Natural-scroll settings are the user's: "up" is the direction the platform reports as "scroll up" after its own inversion rules, as for any other scroll view.
 
 **Step.** One step multiplies or divides `z` by **1.25**. The wheel uses the same step per notch: a *notch* is one discrete wheel click, or 40 logical pixels of smooth scrolling accumulated (frontends MAY expose finer smoothing, but one notch MUST equal one step so that all frontends reach the same levels from the same input). Smooth scrolling accumulates: the remainder below one notch carries over, is dropped when the direction reverses, and is dropped after 500 ms without input. From 1× a user reaches 8× after 10 notches (1.25¹⁰ ≈ 9.3, clamped to 8).
 
-**Zoom around a point.** Let `p` be the anchor in normalised frame coordinates before the change (the pointer, or the visible rectangle's centre). The picture point under the anchor stays under the anchor: the new centre is `c' = p − (p − c) × (z / z')`, then the clamp applies. The picture rectangle is the aspect-fit area of the frame; when no frame exists (stopped, paused, connecting) it is the aspect-fit area of the camera's declared ratio (16:9 when unknown). When the pointer is over the letterbox bars, use the nearest point of the picture rectangle. When the pointer's position is unknown (a key press), use the centre.
+**Zoom around a point.** Let `p` be the anchor in normalised frame coordinates before the change (the pointer, or the visible rectangle's centre). The anchor `p = c + (u − 0.5) / z`, with `u` the pointer's position inside the picture rectangle from 0 to 1 per axis (clamped to it). The picture point under the anchor stays under the anchor: the new centre is `c' = p − (p − c) × (z / z')`, then the clamp applies. The picture rectangle is the aspect-fit area of the frame; when no frame exists (stopped, paused, connecting) it is the aspect-fit area of the camera's declared ratio (16:9 when unknown). When the pointer is over the letterbox bars, use the nearest point of the picture rectangle. When the pointer's position is unknown (a key press), use the centre.
 
-**Drag pan.** Dragging by `(dx, dy)` screen pixels moves the centre by `(−dx, −dy) / (fit_size × z)` in normalised units, where `fit_size` is the aspect-fit picture rectangle's width and height in pixels at 1×,, so the picture follows the pointer, then clamps. A press that moves by 4 or fewer logical pixels before release is a click, not a drag, and does nothing (see below). While panning the cursor SHOULD be a grabbing hand; while `z > 1` and the toggle is on it SHOULD be an open hand over the video. Releasing the button ends it. Losing the pointer grab (focus loss, window deactivation) ends it.
+**Drag pan.** Dragging by `(dx, dy)` screen pixels moves the centre by `(−dx, −dy) / (fit_size × z)` in normalised units per axis (`dx / (fit_w × z)`, `dy / (fit_h × z)`), where `fit_w`, `fit_h` are the aspect-fit picture rectangle's width and height in pixels at 1×, so the picture follows the pointer, then clamps. A press that moves by 4 or fewer logical pixels before release is a click, not a drag, and does nothing (see below). While panning the cursor SHOULD be a grabbing hand; while `z > 1` and the toggle is on it SHOULD be an open hand over the video. Releasing the button ends it. Losing the pointer grab (focus loss, window deactivation) ends it.
 
 **At the limits.** Zooming in at 8× or out at 1× does nothing and gives no error. Wheel input at 1× while zooming out does not scroll the grid; the toggle owning the wheel is steady.
 
@@ -131,7 +131,7 @@ Zoom state returns to `z = 1`, centre `(0.5, 0.5)` on:
 
 1. The user presses `0` (toggle on) or the zoom indicator.
 2. The surface switches (profile change or any saved change to the camera, see [feed-window.md](feed-window.md#profile-menu-and-profile-changes)), or, for a tile, the camera is edited so that its stream reconnects. The frame may have a new size or aspect ratio, so the old crop no longer means anything.
-3. The surface closes: the expanded view is left, a feed window closes, the tile is removed, the Loading page shows, or the app quits. A new surface never starts zoomed, and re-expanding the same camera starts at 1×.
+3. The surface closes: the expanded view is left, a feed window closes, the tile is removed, or the app quits. A new surface never starts zoomed, and re-expanding the same camera starts at 1×.
 4. The tile's camera is removed and re-added (a new tile).
 
 Zoom state is **kept** when:
