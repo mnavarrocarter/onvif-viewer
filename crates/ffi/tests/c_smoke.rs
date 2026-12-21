@@ -26,7 +26,8 @@ fn c_compiler() -> Option<String> {
         .map(|_| candidate)
 }
 
-/// Where the library is built: the profile directory this test runs from.
+/// Where the library is built: the `debug` or `release` directory of the
+/// target directory, matching how `cargo test` itself was built.
 struct Build {
     target_dir: PathBuf,
     profile_dir: PathBuf,
