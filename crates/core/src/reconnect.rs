@@ -15,24 +15,24 @@ const JITTER: f64 = 0.2;
 
 /// Exponential backoff between reconnection attempts.
 #[derive(Debug, Default)]
-pub(crate) struct Backoff {
+pub struct Backoff {
     failures: u32,
     playing_since: Option<Instant>,
 }
 
 impl Backoff {
     /// Records that the stream started playing.
-    pub(crate) fn playing(&mut self, now: Instant) {
+    pub fn playing(&mut self, now: Instant) {
         self.playing_since.get_or_insert(now);
     }
 
     /// Forgets earlier failures, as when the user asks to retry.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::default();
     }
 
     /// How long to wait before reconnecting after a failure at `now`.
-    pub(crate) fn next_delay(&mut self, now: Instant) -> Duration {
+    pub fn next_delay(&mut self, now: Instant) -> Duration {
         self.delay(now, random_fraction())
     }
 
@@ -63,16 +63,16 @@ fn random_fraction() -> f64 {
 
 /// Why a stream could not start.
 #[derive(Debug)]
-pub(crate) struct StartError {
-    pub(crate) message: &'static str,
-    /// Whether trying again could help. It cannot for a missing GStreamer
-    /// plugin.
-    pub(crate) retry: bool,
+pub struct StartError {
+    pub message: &'static str,
+    /// Whether trying again could help. It cannot when the setup lacks
+    /// something the user must install or fix.
+    pub retry: bool,
 }
 
 impl StartError {
     /// A failure that may pass, such as the camera refusing the stream.
-    pub(crate) fn temporary(message: &'static str) -> Self {
+    pub fn temporary(message: &'static str) -> Self {
         Self {
             message,
             retry: true,
@@ -80,7 +80,7 @@ impl StartError {
     }
 
     /// A failure that needs the user to fix the setup first.
-    pub(crate) fn setup(message: &'static str) -> Self {
+    pub fn setup(message: &'static str) -> Self {
         Self {
             message,
             retry: false,
@@ -89,7 +89,7 @@ impl StartError {
 }
 
 /// The status shown while waiting to reconnect.
-pub(crate) fn waiting_message(reason: &str, delay: Duration) -> String {
+pub fn waiting_message(reason: &str, delay: Duration) -> String {
     let seconds = delay.as_secs_f64().round().max(1.0);
     format!("{reason}\nReconnecting in {seconds} s…")
 }

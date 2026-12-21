@@ -166,7 +166,7 @@ async fn retargeted(mut requests: watch::Receiver<PtzRequest>, generation: u64) 
 /// Stops a camera the worker is leaving, without waiting long for it.
 async fn stop_before_leaving(
     connection: &Connection,
-    lease: &mut Option<crate::ptz_lease::Lease>,
+    lease: &mut Option<viewer_core::ptz_lease::Lease>,
     events: &dyn Fn(PtzEvent),
 ) {
     let stop = connection.camera.ptz_stop(&connection.token);
@@ -192,7 +192,7 @@ async fn stop_before_leaving(
 // direction, a new target or shutdown never waits for a slow camera.
 async fn run_ptz(mut requests: watch::Receiver<PtzRequest>, events: impl Fn(PtzEvent)) {
     let mut connection: Option<Connection> = None;
-    let mut lease: Option<crate::ptz_lease::Lease> = None;
+    let mut lease: Option<viewer_core::ptz_lease::Lease> = None;
     let mut moving = false;
     let mut busy_reported = false;
     let mut failures = Failures::default();
@@ -258,7 +258,7 @@ async fn run_ptz(mut requests: watch::Receiver<PtzRequest>, events: impl Fn(PtzE
         };
         let result = if request.direction != (0.0, 0.0) {
             if lease.is_none() {
-                lease = crate::ptz_lease::Lease::acquire(current.camera_id);
+                lease = viewer_core::ptz_lease::Lease::acquire(current.camera_id);
                 if lease.is_none() {
                     // Another viewer is moving the camera. Keep trying while
                     // the key is held, and say so once.
@@ -914,7 +914,7 @@ mod tests {
         let (address, actions) = mock_camera(0);
         let mut target = target(address);
         target.source.id = 0x5054_5a5f_4255_5359;
-        let other_viewer = crate::ptz_lease::Lease::acquire(target.source.id).unwrap();
+        let other_viewer = viewer_core::ptz_lease::Lease::acquire(target.source.id).unwrap();
         let (request, events, worker) = spawn_worker(PtzRequest {
             target: Some(target),
             direction: (0.0, -0.5),
@@ -1001,7 +1001,7 @@ mod tests {
         };
         assert_eq!(message, "Camera does not support this ONVIF operation");
         // The camera acknowledged the stop, so other viewers may move it.
-        crate::ptz_lease::Lease::acquire(camera_id)
+        viewer_core::ptz_lease::Lease::acquire(camera_id)
             .expect("the lease was kept")
             .stopped();
         // Pan and tilt stay off for this target, whatever the keys do.
@@ -1042,7 +1042,7 @@ mod tests {
         let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(event, PtzEvent::Supported(8, true)), "{event:?}");
         // The old camera was released, and the held key moves the new one.
-        crate::ptz_lease::Lease::acquire(old_id)
+        viewer_core::ptz_lease::Lease::acquire(old_id)
             .expect("the old camera's lease was kept")
             .stopped();
         wait_for_action(&new_actions, "ContinuousMove");
@@ -1078,7 +1078,7 @@ mod tests {
         drop(request);
         wait_for_action(&actions, "Stop");
         join_quickly(worker);
-        crate::ptz_lease::Lease::acquire(camera_id)
+        viewer_core::ptz_lease::Lease::acquire(camera_id)
             .expect("the lease was kept after the worker ended")
             .stopped();
     }

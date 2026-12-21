@@ -6,8 +6,6 @@ mod grid_playback;
 mod library;
 mod library_store;
 mod ptz;
-mod ptz_lease;
-mod reconnect;
 mod recorder;
 mod settings;
 mod storage;

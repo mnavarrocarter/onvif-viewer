@@ -13,7 +13,7 @@ struct Movement {
     owner: String,
     token: String,
     camera: onvif::Camera,
-    lease: crate::ptz_lease::Lease,
+    lease: viewer_core::ptz_lease::Lease,
     renewed: Instant,
 }
 
@@ -83,7 +83,7 @@ impl PtzLeases {
             {
                 return Err("This profile does not support continuous PTZ".into());
             }
-            let lease = crate::ptz_lease::Lease::acquire(source.id)
+            let lease = viewer_core::ptz_lease::Lease::acquire(source.id)
                 .ok_or("Another viewer controls this camera")?;
             *active = Some(Movement {
                 owner: session.to_owned(),

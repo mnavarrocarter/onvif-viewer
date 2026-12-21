@@ -9,9 +9,9 @@ use gstreamer as gst;
 
 use crate::capture::Capture;
 use crate::ptz::PtzControl;
-use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
 use crate::stream::{self, Connecting, Connection, PlayerOptions, ProfileChoice};
+use viewer_core::reconnect::{self, Backoff, StartError};
 
 const DROP_INDICATOR_DURATION: Duration = Duration::from_secs(5);
 
