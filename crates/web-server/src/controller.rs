@@ -1,11 +1,11 @@
-//! Serializes listener reconfiguration away from GTK and owns its shutdown.
+//! Serializes listener reconfiguration away from the UI thread and owns its shutdown.
 use crate::{
-    web_config::{self, Config},
-    web_server,
+    config::{self, Config},
+    server,
 };
 use std::sync::{Arc, RwLock, mpsc};
 use tokio::sync::oneshot;
-use viewer_core::storage::Source;
+use viewer_core::{secrets::SecretStore, storage::Source};
 
 type Reply = oneshot::Sender<Result<(), String>>;
 /// The answer to a command, awaited on the main loop.
@@ -24,7 +24,7 @@ impl Controller {
     /// Starts the controller, which starts the server if it is enabled. The
     /// answer reports whether it could; it is dropped without one if the
     /// controller's thread could not start.
-    pub fn start() -> (Self, Answer) {
+    pub fn start(secrets: Box<dyn SecretStore>) -> (Self, Answer) {
         let (commands, rx) = mpsc::channel();
         let (startup, result) = oneshot::channel();
         let sources = Arc::new(RwLock::new(Vec::new()));
@@ -33,7 +33,7 @@ impl Controller {
             .name("lan-controller".into())
             .spawn(move || {
                 let mut running = None;
-                let initial = web_config::load()
+                let initial = config::load(secrets.as_ref())
                     .map_err(|e| e.to_string())
                     .and_then(|config| apply(&mut running, config, &shared));
                 let _ = startup.send(initial);
@@ -72,13 +72,13 @@ impl Controller {
 /// The server that is running, and the settings it was started with.
 struct Running {
     config: Config,
-    _server: web_server::Server,
+    _server: server::Server,
 }
 fn start(
     config: Config,
     sources: &Arc<RwLock<Vec<Source>>>,
-) -> Result<Running, web_server::StartError> {
-    let server = web_server::start(config.clone(), sources.clone())?;
+) -> Result<Running, server::StartError> {
+    let server = server::start(config.clone(), sources.clone())?;
     Ok(Running {
         config,
         _server: server,
@@ -94,7 +94,7 @@ fn apply(
         drop(running.take());
         return Ok(());
     }
-    web_config::validate(&config).map_err(|e| e.to_string())?;
+    config::validate(&config).map_err(|e| e.to_string())?;
     // On a different address, start the new server before stopping the old one, so a
     // failure (such as a port in use) leaves the old one and its sessions untouched.
     if let Some(current) = running.as_ref()

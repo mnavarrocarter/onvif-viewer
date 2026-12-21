@@ -14,16 +14,6 @@ mod stream;
 #[cfg(test)]
 mod testing;
 #[cfg(feature = "lan-viewer")]
-mod web_config;
-#[cfg(feature = "lan-viewer")]
-mod web_controller;
-#[cfg(feature = "lan-viewer")]
-mod web_ptz;
-#[cfg(feature = "lan-viewer")]
-mod web_security;
-#[cfg(feature = "lan-viewer")]
-mod web_server;
-#[cfg(feature = "lan-viewer")]
 mod web_settings;
 
 use std::cell::{Cell, RefCell};
@@ -149,7 +139,7 @@ fn build_ui(app: &Application) {
     });
     window.add_action(&about);
     #[cfg(feature = "lan-viewer")]
-    let (web, web_startup) = web_controller::Controller::start();
+    let (web, web_startup) = web_server::controller::Controller::start(Box::new(KeyringSecrets));
     let library = Rc::new(Library {
         window: window.downgrade(),
         layout: layout.clone(),

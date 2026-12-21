@@ -1,5 +1,6 @@
-//! Persistent LAN viewer configuration. Passwords are stored only in Secret Service.
-//! `load` and `save` perform blocking disk/keyring I/O; call them off the GTK thread.
+//! Persistent LAN viewer configuration. Passwords are stored only in the platform
+//! secret store, which the caller supplies.
+//! `load` and `save` perform blocking disk and secret store I/O; call them off the UI thread.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use viewer_core::secrets::SecretStore;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -47,14 +49,8 @@ fn secret_error() -> Error {
         "Cannot access the password store. Unlock GNOME Keyring and check that Secret Service is running.",
     )
 }
-fn entry(key: &str) -> Result<keyring::Entry, Error> {
-    keyring::Entry::new("onvif-viewer", key).map_err(|_| secret_error())
-}
-fn delete_secret(key: &str) -> Result<(), Error> {
-    match entry(key)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err(secret_error()),
-    }
+fn delete_secret(secrets: &dyn SecretStore, key: &str) -> Result<(), Error> {
+    secrets.delete(key).map_err(|_| secret_error())
 }
 
 fn directory() -> Result<PathBuf, Error> {
@@ -68,7 +64,7 @@ fn directory() -> Result<PathBuf, Error> {
     Ok(base.join("onvif-viewer"))
 }
 
-// Serialize readers and writers, including the lifetime of keyring references.
+// Serialize readers and writers, including the lifetime of secret store references.
 fn with_store<T>(f: impl FnOnce(&mut Connection) -> Result<T, Error>) -> Result<T, Error> {
     let dir = directory()?;
     fs::create_dir_all(&dir).map_err(|_| db_error())?;
@@ -104,7 +100,7 @@ fn prepare(db: &Connection) -> rusqlite::Result<()> {
 
 /// Load settings, returning disabled defaults on a fresh installation.
 /// A missing/inaccessible saved password is an error, never an empty fallback.
-pub fn load() -> Result<Config, Error> {
+pub fn load(secrets: &dyn SecretStore) -> Result<Config, Error> {
     with_store(|db| {
         let row = db
             .query_row(
@@ -132,7 +128,11 @@ pub fn load() -> Result<Config, Error> {
             None => Config::default().bind,
         };
         let password = match key {
-            Some(key) => entry(&key)?.get_password().map_err(|_| secret_error())?,
+            // A missing secret is an error, as it was when the password store reported it.
+            Some(key) => secrets
+                .get(&key)
+                .map_err(|_| secret_error())?
+                .ok_or_else(secret_error)?,
             None => String::new(),
         };
         let config = Config {
@@ -180,8 +180,8 @@ pub fn validate_new(config: &Config) -> Result<(), Error> {
 }
 
 /// Persist settings atomically with respect to other users of this API.
-/// Old secrets are queued for cleanup so a failed keyring deletion is retried.
-pub fn save(config: &Config) -> Result<(), Error> {
+/// Old secrets are queued for cleanup so a failed secret deletion is retried.
+pub fn save(config: &Config, secrets: &dyn SecretStore) -> Result<(), Error> {
     validate_new(config)?;
     with_store(|db| {
         let old: Option<String> = db
@@ -203,7 +203,7 @@ pub fn save(config: &Config) -> Result<(), Error> {
                 .map_err(|_| db_error())?
         };
         for key in pending {
-            delete_secret(&key)?;
+            delete_secret(secrets, &key)?;
             db.execute("DELETE FROM secret_cleanup WHERE secret_key=?1", [&key])
                 .map_err(|_| db_error())?;
         }
@@ -213,8 +213,8 @@ pub fn save(config: &Config) -> Result<(), Error> {
             let key = format!("web-viewer-{}", uuid::Uuid::new_v4());
             db.execute("INSERT INTO secret_cleanup VALUES (?1)", [&key])
                 .map_err(|_| db_error())?;
-            entry(&key)?
-                .set_password(&config.password)
+            secrets
+                .set(&key, &config.password)
                 .map_err(|_| secret_error())?;
             Some(key)
         };
@@ -231,7 +231,7 @@ pub fn save(config: &Config) -> Result<(), Error> {
         tx.commit().map_err(|_| db_error())?;
         // The commit is authoritative; failed cleanup remains queued for retry.
         if let Some(old) = old.as_deref()
-            && delete_secret(old).is_ok()
+            && delete_secret(secrets, old).is_ok()
         {
             let _ = db.execute("DELETE FROM secret_cleanup WHERE secret_key=?1", [old]);
         }

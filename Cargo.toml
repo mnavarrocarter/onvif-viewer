@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/gtk", "crates/core", "crates/onvif", "crates/recording", "crates/web-media"]
+members = ["apps/gtk", "crates/core", "crates/onvif", "crates/recording", "crates/web-media", "crates/web-server"]
 resolver = "3"
 
 [workspace.package]

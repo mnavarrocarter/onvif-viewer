@@ -5,7 +5,7 @@
 //! a receiver that reports success or an actionable server error. A failed apply
 //! leaves the saved configuration intact and the dialog open for correction.
 
-use crate::web_config::{self, Config};
+use crate::keyring_secrets::KeyringSecrets;
 use adw::prelude::*;
 use adw::{glib, gtk};
 use std::{
@@ -14,6 +14,7 @@ use std::{
     rc::Rc,
 };
 use tokio::sync::oneshot;
+use web_server::config::Config;
 
 type ApplyResult = Result<(), String>;
 
@@ -68,7 +69,7 @@ impl Form {
         self.message("Loading LAN viewer settings…");
         let ui = Rc::clone(self);
         wait_for(
-            work(|| web_config::load().map_err(|e| e.to_string())),
+            work(|| web_server::config::load(&KeyringSecrets).map_err(|e| e.to_string())),
             move |result| {
                 ui.retry.set_sensitive(true);
                 match result {
@@ -255,7 +256,7 @@ pub fn open(
             username: ui.username.text().to_string(),
             password: ui.password.text().to_string(),
         };
-        if let Err(error) = web_config::validate_new(&config) {
+        if let Err(error) = web_server::config::validate_new(&config) {
             ui.message(&error.to_string());
             return;
         }
@@ -265,7 +266,7 @@ pub fn open(
         let to_save = config.clone();
         let on_apply = Rc::clone(&on_apply);
         wait_for(
-            work(move || web_config::save(&to_save).map_err(|e| e.to_string())),
+            work(move || web_server::config::save(&to_save, &KeyringSecrets).map_err(|e| e.to_string())),
             move |result| match result {
                 Err(error) => {
                     ui.fields.set_sensitive(true);
