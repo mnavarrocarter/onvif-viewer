@@ -55,7 +55,9 @@ P/Invoke against the shared library with the same signatures.
   a function or struct, changing a status value's meaning). Adding functions
   does not change it, and neither does a new `ViewerStatus` value (callers
   must treat an unknown status as a failure). The structs a caller fills in or
-  reads field by field (`ViewerCamera`, `ViewerProfile`, `ViewerSecretStore`; flags in them are one
+  reads field by field (`ViewerCamera`, `ViewerProfile`, `ViewerSecretStore`, `ViewerStreamConfig`,
+  `ViewerStreamCallbacks`, `ViewerCodecParameters`, `ViewerFrame`,
+  `ViewerStreamStatus`; flags in them are one
   byte, so a C# caller marshals them as `byte`/`U1`)
   have a fixed layout: adding, removing or reordering a field changes it, so
   that bumps the version. `viewer_version()` is the package version, for display.
@@ -174,8 +176,8 @@ What the callbacks receive:
   sets), with `keyframe` and `discontinuity` flags. Frames start at a keyframe.
   `pts_us` is in microseconds on a timeline that starts at 0 with the first
   frame and keeps counting across reconnects, so frames from before and after
-  one can be recorded together. A new connection's first frame has
-  `discontinuity` set.
+  one can be recorded together. The first frame after a
+  reconnect has `discontinuity` set.
 
 Rules for stream sessions:
 
