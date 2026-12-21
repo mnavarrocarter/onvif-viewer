@@ -1,0 +1,16 @@
+[package]
+name = "stream"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+md-5 = "0.10"
+rtp-types = "0.2"
+rtsp-types = "0.2"
+sdp-types = "0.3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "time", "io-util"] }
