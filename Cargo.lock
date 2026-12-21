@@ -1690,7 +1690,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onvif"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "onvif-viewer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "gstreamer",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "recording"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gstreamer",
  "stream",
@@ -2364,7 +2364,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stream"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "md-5",
@@ -2804,7 +2804,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "onvif",
  "rusqlite",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cbindgen",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "web-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gstreamer",
  "gstreamer-sdp",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "web-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

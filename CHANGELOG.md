@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0](https://github.com/mnavarrocarter/onvif-viewer/compare/v0.2.0...v0.3.0) (2026-12-21)
+
+
+### Features
+
+* **gtk:** add a collapsible camera sidebar ([#86](https://github.com/mnavarrocarter/onvif-viewer/issues/86)) ([54db562](https://github.com/mnavarrocarter/onvif-viewer/commit/54db562a190268a2193907f5c3b645bb68fd51a6))
+* **gtk:** adopt the new tile and dialog styling ([#89](https://github.com/mnavarrocarter/onvif-viewer/issues/89)) ([ad46237](https://github.com/mnavarrocarter/onvif-viewer/commit/ad46237f6f3bb250a5bef06b5dc63b93ccd05c0d))
+* **gtk:** click a camera to view it full screen ([#78](https://github.com/mnavarrocarter/onvif-viewer/issues/78)) ([9d11289](https://github.com/mnavarrocarter/onvif-viewer/commit/9d11289a832e8914868692807c77ac93d9d0ca50))
+* **gtk:** zoom video with the wheel and +/- while PTZ is on ([#87](https://github.com/mnavarrocarter/onvif-viewer/issues/87)) ([a2d5c38](https://github.com/mnavarrocarter/onvif-viewer/commit/a2d5c3849265d3d9448a29a07576930a8e17f3d8))
+* **macos:** add camera list and add camera sheet ([#99](https://github.com/mnavarrocarter/onvif-viewer/issues/99)) ([2719a4d](https://github.com/mnavarrocarter/onvif-viewer/commit/2719a4d5d26eae7ee48ccf8032034a05aa820d58))
+* **macos:** add full screen and feed windows ([#105](https://github.com/mnavarrocarter/onvif-viewer/issues/105)) ([01b58f5](https://github.com/mnavarrocarter/onvif-viewer/commit/01b58f5e48d94a0a39ed10b446904e314cb704ea))
+* **macos:** add pan, tilt and digital zoom ([#103](https://github.com/mnavarrocarter/onvif-viewer/issues/103)) ([b5c288a](https://github.com/mnavarrocarter/onvif-viewer/commit/b5c288acff3e2a9471096a5e26f5fc218d327b4a)), refs [#66](https://github.com/mnavarrocarter/onvif-viewer/issues/66)
+* **macos:** add snapshot and recording ([#104](https://github.com/mnavarrocarter/onvif-viewer/issues/104)) ([d855039](https://github.com/mnavarrocarter/onvif-viewer/commit/d855039508d7811f4551897df94ea111bf5b0e00))
+* **macos:** add the camera grid and collapsible sidebar ([#102](https://github.com/mnavarrocarter/onvif-viewer/issues/102)) ([8a00163](https://github.com/mnavarrocarter/onvif-viewer/commit/8a001639b646cd5601720620dfcd727483d49f83))
+* **macos:** play a camera with VideoToolbox ([#101](https://github.com/mnavarrocarter/onvif-viewer/issues/101)) ([68f3967](https://github.com/mnavarrocarter/onvif-viewer/commit/68f3967d29245ffd043996f230a63ff9d6d912e3))
+
+
+### Bug Fixes
+
+* **recording:** keep every track when rtspsrc reports all pads ([#107](https://github.com/mnavarrocarter/onvif-viewer/issues/107)) ([5bd1148](https://github.com/mnavarrocarter/onvif-viewer/commit/5bd1148aaf51d3f2962479fb580dface36f734b7))
+
 ## [0.2.0](https://github.com/mnavarrocarter/onvif-viewer/compare/v0.1.0...v0.2.0) (2026-12-06)
 
 
