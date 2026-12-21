@@ -10,6 +10,7 @@ use gstreamer as gst;
 use crate::capture::Capture;
 use crate::ptz::PtzControl;
 use crate::stream::{self, Connecting, Connection, PlayerOptions, ProfileChoice};
+use crate::zoom_view::ZoomView;
 use viewer_core::reconnect::{self, Backoff, StartError};
 use viewer_core::storage::Source;
 
@@ -35,6 +36,7 @@ struct Ui {
     retry: gtk::Button,
     drop_indicator: gtk::Label,
     picture: gtk::Picture,
+    zoom: Rc<ZoomView>,
     /// The window a recording reports a failure over once the view is gone.
     report_to: glib::WeakRef<gtk::Window>,
     capture: Rc<Capture>,
@@ -97,6 +99,7 @@ impl Ui {
 
     fn close(&self) {
         self.ptz.shutdown();
+        self.zoom.reset();
         // The view is going away, so a recording reports a failure over the
         // window it was opened from.
         self.capture.close(Some(self.report_to.clone()));
@@ -285,6 +288,8 @@ impl Ui {
     /// Reconnects to the camera with a changed source, such as a new profile.
     fn change_source(self: &Rc<Self>, source: Source) {
         self.ptz.deactivate();
+        // The new stream may have another size, so the old crop means nothing.
+        self.zoom.reset();
         self.capture.cancel_snapshot();
         {
             let mut state = self.state.borrow_mut();
@@ -301,6 +306,7 @@ impl Ui {
         self.capture.set_stream(None);
         self.capture.set_camera(&source);
         let profile = stream::window_profile(&source.profiles, source.selected_profile.as_deref());
+        self.zoom.set_declared_aspect(declared_aspect(profile));
         self.title.set_title(&source.name);
         self.title.set_subtitle(&subtitle(
             &source.model,
@@ -313,6 +319,14 @@ impl Ui {
         self.status.set_visible(true);
         self.connect_camera();
     }
+}
+
+/// The width over height a profile declares, or 0 when it does not.
+fn declared_aspect(profile: Option<&onvif::Profile>) -> f64 {
+    profile
+        .and_then(|profile| profile.width.zip(profile.height))
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .map_or(0.0, |(width, height)| f64::from(width) / f64::from(height))
 }
 
 fn subtitle(model: &str, profile: &str) -> String {
@@ -397,6 +411,8 @@ fn build(
     status.set_halign(gtk::Align::Center);
     status.set_valign(gtk::Align::Center);
     status.add_css_class("dim-label");
+    // Wheel and drag over the text still reach the zoomed picture.
+    status.set_can_target(false);
     let retry = gtk::Button::with_label("Retry");
     retry.set_halign(gtk::Align::Center);
     retry.add_css_class("pill");
@@ -407,7 +423,9 @@ fn build(
     status_box.append(&status);
     status_box.append(&retry);
     let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(&picture));
+    let zoom = ZoomView::new(&picture);
+    zoom.set_declared_aspect(declared_aspect(profile));
+    overlay.set_child(Some(&zoom.widget()));
     overlay.add_overlay(&status_box);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     toolbar.add_css_class("grid-controls");
@@ -467,6 +485,7 @@ fn build(
         }
     });
     toolbar.insert_child_after(&ptz.button(), Some(&volume));
+    zoom.bind_toggle(&ptz.button());
     let ui = Rc::new(Ui {
         source: RefCell::new(source),
         title: title.clone(),
@@ -474,6 +493,7 @@ fn build(
         retry: retry.clone(),
         drop_indicator: drop_indicator.clone(),
         picture,
+        zoom,
         report_to,
         capture,
         ptz,
@@ -530,10 +550,10 @@ fn steer_with_keys(ui: &Rc<Ui>, widget: &impl IsA<gtk::Widget>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(ui);
-    keys.connect_key_pressed(move |_, key, _, _| {
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
         if weak
             .upgrade()
-            .is_some_and(|ui| ui.ptz.handle_key(key, true))
+            .is_some_and(|ui| ui.zoom.handle_surface_key(&ui.ptz, key, modifiers, true))
         {
             glib::Propagation::Stop
         } else {
@@ -640,10 +660,17 @@ impl View {
         self.ui.change_source(source);
     }
 
-    /// Steers the camera with an arrow key once pan/tilt is on. Returns
-    /// whether the key was used.
-    pub fn handle_key(&self, key: gtk::gdk::Key, pressed: bool) -> bool {
-        self.ui.ptz.handle_key(key, pressed)
+    /// Zooms the picture or steers the camera with a key once the PTZ toggle
+    /// is on. Returns whether the key was used.
+    pub fn handle_key(
+        &self,
+        key: gtk::gdk::Key,
+        modifiers: gtk::gdk::ModifierType,
+        pressed: bool,
+    ) -> bool {
+        self.ui
+            .zoom
+            .handle_surface_key(&self.ui.ptz, key, modifiers, pressed)
     }
 
     pub fn deactivate_ptz(&self) {

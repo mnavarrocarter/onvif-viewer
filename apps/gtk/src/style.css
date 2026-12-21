@@ -16,3 +16,20 @@
 .grid-controls scale slider {
     box-shadow: 0 1px 3px alpha(black, 0.8);
 }
+
+.zoom-badge {
+  min-height: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: none;
+  box-shadow: none;
+  background: rgba(0, 0, 0, 0.6);
+  color: white;
+  font-weight: bold;
+}
+
+.zoom-badge:hover {
+  background: rgba(0, 0, 0, 0.8);
+}

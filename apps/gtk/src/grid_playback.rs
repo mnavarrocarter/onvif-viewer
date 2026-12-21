@@ -9,6 +9,7 @@ use gstreamer as gst;
 
 use crate::capture::Capture;
 use crate::stream::{self, Connecting, Connection, PlayerOptions, ProfileChoice};
+use crate::zoom_view::ZoomView;
 use viewer_core::reconnect::{self, Backoff, StartError};
 use viewer_core::storage::Source;
 /// A playing tile that stays out of view this long, scrolled away or with
@@ -85,6 +86,7 @@ pub struct GridPlayback {
     source: RefCell<Source>,
     widget: gtk::Overlay,
     picture: gtk::Picture,
+    zoom: Rc<ZoomView>,
     status: gtk::Label,
     capture: Rc<Capture>,
     /// Called when the tile stops playing by itself.
@@ -105,6 +107,8 @@ impl GridPlayback {
         status.set_halign(gtk::Align::Center);
         status.set_valign(gtk::Align::Center);
         status.add_css_class("grid-status");
+        // Wheel and drag over the text still reach the zoomed picture.
+        status.set_can_target(false);
 
         let widget = gtk::Overlay::new();
         widget.set_hexpand(true);
@@ -112,7 +116,8 @@ impl GridPlayback {
         // Keep the paintable's intrinsic resolution out of the grid's size request.
         // The picture is allocated to the overlay instead of measuring the tile.
         widget.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
-        widget.add_overlay(&picture);
+        let zoom = ZoomView::new(&picture);
+        widget.add_overlay(&zoom.widget());
         widget.add_overlay(&status);
 
         let weak_widget = widget.downgrade();
@@ -127,6 +132,7 @@ impl GridPlayback {
             source: RefCell::new(source),
             widget,
             picture,
+            zoom,
             status,
             capture,
             on_stopped: RefCell::new(None),
@@ -147,6 +153,11 @@ impl GridPlayback {
 
     pub fn widget(&self) -> gtk::Widget {
         self.widget.clone().upcast()
+    }
+
+    /// The digital zoom of the tile's picture.
+    pub fn zoom(&self) -> &Rc<ZoomView> {
+        &self.zoom
     }
 
     /// Calls `on_stopped` whenever the tile stops playing by itself, after
@@ -276,6 +287,10 @@ impl GridPlayback {
         };
         self.capture.set_camera(&source);
         *self.source.borrow_mut() = source;
+        if reconnect {
+            // The new frames may have another size, so the old crop means nothing.
+            self.zoom.reset();
+        }
         if reconnect && self.is_playing() {
             self.clear_playback();
             let mut state = self.state.borrow_mut();

@@ -8,6 +8,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use viewer_core::ptz::{self, Arrow, Event, HeldArrows, Request, Target};
 use viewer_core::storage::Source;
 
+const UNAVAILABLE_AFTER_ERROR: &str = "Pan and tilt are unavailable after an error";
+
 /// The arrow-key pan/tilt control of one camera view. Support is checked up
 /// front by a short-lived thread. The worker thread, which moves the camera
 /// and keeps a camera connection, is only started when the control is first
@@ -22,6 +24,10 @@ pub(crate) struct PtzControl {
     target: RefCell<Option<Target>>,
     generation: Cell<u64>,
     keys: Cell<HeldArrows>,
+    /// Whether the arrow keys steer the camera: pan/tilt is supported and
+    /// the link to the camera is up. The toggle also serves digital zoom, so
+    /// it stays usable when this is off.
+    arrows: Cell<bool>,
     stopped: Cell<bool>,
     on_error: Box<dyn Fn(String)>,
 }
@@ -35,7 +41,6 @@ impl PtzControl {
         let button = gtk::ToggleButton::new();
         button.add_css_class("flat");
         button.add_css_class("circular");
-        button.set_sensitive(false);
         let icon = gtk::DrawingArea::new();
         icon.set_content_width(16);
         icon.set_content_height(16);
@@ -74,6 +79,7 @@ impl PtzControl {
             target: RefCell::new(None),
             generation: Cell::new(0),
             keys: Cell::new(HeldArrows::default()),
+            arrows: Cell::new(false),
             stopped: Cell::new(false),
             on_error: Box::new(on_error),
         });
@@ -111,8 +117,7 @@ impl PtzControl {
             let _ = event_tx.send(event);
         });
         if worker.is_err() {
-            self.deactivate();
-            self.button.set_sensitive(false);
+            self.disable_arrows();
             self.button
                 .set_tooltip_text(Some("Could not start the pan/tilt worker"));
             (self.on_error)("Could not start the pan/tilt worker.".into());
@@ -132,8 +137,10 @@ impl PtzControl {
             if let Some(control) = weak.upgrade()
                 && !control.stopped.get()
             {
-                control.deactivate();
-                control.button.set_sensitive(false);
+                control.disable_arrows();
+                control
+                    .button
+                    .set_tooltip_text(Some(UNAVAILABLE_AFTER_ERROR));
                 (control.on_error)("The pan/tilt worker ended unexpectedly.".into());
             }
         });
@@ -153,6 +160,7 @@ impl PtzControl {
 
     pub(crate) fn configure(self: &Rc<Self>, source: Source, token: Option<String>) {
         self.deactivate();
+        self.arrows.set(false);
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         let target = token.map(|token| Target {
@@ -167,15 +175,19 @@ impl PtzControl {
             return;
         }
         if let Some(sender) = &*self.request.borrow() {
-            self.button.set_sensitive(false);
-            self.button
-                .set_tooltip_text(Some("Checking pan/tilt support…"));
+            let has_target = target.is_some();
+            self.button.set_sensitive(has_target);
+            self.button.set_tooltip_text(Some(if has_target {
+                "Checking pan/tilt support…"
+            } else {
+                "Pan and tilt are not available for this camera"
+            }));
             sender.send_modify(|request| {
                 request.direction = (0.0, 0.0);
                 request.target = target;
             });
         } else if let Some(target) = target {
-            self.button.set_sensitive(false);
+            self.button.set_sensitive(true);
             let (report, answer) = oneshot::channel();
             let check = ptz::spawn_support_check(target, move |event| {
                 let _ = report.send(event);
@@ -210,6 +222,14 @@ impl PtzControl {
         }
     }
 
+    /// Stops steering the camera, for a problem with pan/tilt. The toggle
+    /// stays as the user left it, because digital zoom does not need the
+    /// camera.
+    fn disable_arrows(&self) {
+        self.arrows.set(false);
+        self.clear_keys();
+    }
+
     fn clear_keys(&self) {
         self.keys.set(HeldArrows::default());
         if let Some(sender) = &*self.request.borrow() {
@@ -241,7 +261,7 @@ impl PtzControl {
             gtk::gdk::Key::Down => Arrow::Down,
             _ => return false,
         };
-        if !self.button.is_active() {
+        if !self.button.is_active() || !self.arrows.get() {
             return false;
         }
         let mut keys = self.keys.get();
@@ -258,21 +278,22 @@ impl PtzControl {
         match event {
             Event::Supported(generation, supported) => {
                 if generation == self.generation.get() {
-                    if !supported {
-                        self.deactivate();
+                    if supported {
+                        self.arrows.set(true);
+                    } else {
+                        self.disable_arrows();
                     }
-                    self.button.set_sensitive(supported);
+                    self.button.set_sensitive(true);
                     self.button.set_tooltip_text(Some(if supported {
                         "Enable arrow-key pan and tilt"
                     } else {
-                        "Pan and tilt are not supported for this profile"
+                        "Digital zoom (pan and tilt are not supported for this profile)"
                     }));
                 }
             }
             Event::Reconnecting(generation, error) => {
                 if generation == self.generation.get() {
-                    self.deactivate();
-                    self.button.set_sensitive(false);
+                    self.disable_arrows();
                     self.button.set_tooltip_text(Some(
                         "Lost the connection to the camera; reconnecting pan and tilt…",
                     ));
@@ -291,10 +312,8 @@ impl PtzControl {
             }
             Event::Error(generation, error) => {
                 if generation == self.generation.get() || generation == 0 {
-                    self.deactivate();
-                    self.button.set_sensitive(false);
-                    self.button
-                        .set_tooltip_text(Some("Pan and tilt are unavailable after an error"));
+                    self.disable_arrows();
+                    self.button.set_tooltip_text(Some(UNAVAILABLE_AFTER_ERROR));
                 }
                 (self.on_error)(error);
             }

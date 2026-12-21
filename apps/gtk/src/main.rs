@@ -16,6 +16,8 @@ mod stream;
 mod testing;
 #[cfg(feature = "lan-viewer")]
 mod web_settings;
+mod zoom;
+mod zoom_view;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -234,10 +236,10 @@ fn build_ui(app: &Application) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(&library);
-    keys.connect_key_pressed(move |_, key, _, _| {
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
         if weak
             .upgrade()
-            .is_some_and(|library| library.handle_key_press(key))
+            .is_some_and(|library| library.handle_key_press(key, modifiers))
         {
             glib::Propagation::Stop
         } else {
