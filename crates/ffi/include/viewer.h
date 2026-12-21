@@ -50,6 +50,46 @@
 // the two above is also a failure.
 #define VIEWER_SECRET_FAILED 2
 
+// The profile supports pan and tilt. Sent once the camera answers, and again
+// after every reconnect. Movement requests work from now on.
+#define VIEWER_PTZ_EVENT_PAN_TILT_SUPPORTED 0
+
+// The profile does not support pan and tilt. Movement requests have no
+// effect.
+#define VIEWER_PTZ_EVENT_PAN_TILT_UNSUPPORTED 1
+
+// Pan and tilt failed for good, for example because the camera refused the
+// credentials or the movement. They stay off for this handle. `message`
+// says why.
+#define VIEWER_PTZ_EVENT_ERROR 2
+
+// The camera stopped answering and the library reconnects by itself, with
+// a growing delay. `message` carries the reason with the first event of a
+// series and is NULL after that.
+#define VIEWER_PTZ_EVENT_RECONNECTING 3
+
+// Another viewer is moving the camera. The held movement starts once it
+// stops. Reported once per movement.
+#define VIEWER_PTZ_EVENT_BUSY 4
+
+// What `viewer_ptz_support` returns before the camera has answered.
+#define VIEWER_PTZ_SUPPORT_UNKNOWN 0
+
+// What `viewer_ptz_support` returns when the profile supports pan and tilt.
+#define VIEWER_PTZ_SUPPORT_YES 1
+
+// What `viewer_ptz_support` returns when it does not.
+#define VIEWER_PTZ_SUPPORT_NO 2
+
+// Arrow keys for `viewer_ptz_set_arrow`.
+#define VIEWER_PTZ_ARROW_LEFT 0
+
+#define VIEWER_PTZ_ARROW_RIGHT 1
+
+#define VIEWER_PTZ_ARROW_UP 2
+
+#define VIEWER_PTZ_ARROW_DOWN 3
+
 // The outcome of a call that can fail.
 enum ViewerStatus
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -176,6 +216,12 @@ typedef struct ViewerCore ViewerCore;
 // Create it with `viewer_library_open` and release it with
 // `viewer_library_free`. It is not thread safe.
 typedef struct ViewerLibrary ViewerLibrary;
+
+// An opaque handle to the pan and tilt control of one camera profile.
+//
+// Create it with `viewer_ptz_new` and release it with `viewer_ptz_free`. Its
+// functions are not thread safe: use them from one thread at a time.
+typedef struct ViewerPtz ViewerPtz;
 
 // Where a secret store callback delivers its answer. It is valid only until
 // the callback returns.
@@ -377,6 +423,28 @@ typedef struct {
   ViewerFrameCallback on_frame;
   ViewerStatusCallback on_status;
 } ViewerStreamCallbacks;
+
+// How the library reports what a camera answered.
+//
+// `on_event` is required; `destroy` may be NULL. `on_event` runs on a thread
+// the library owns, never on the caller's. Events can arrive before
+// `viewer_ptz_new` returns and until `viewer_ptz_free` returns, so `user_data`
+// must be usable from the start. `on_event` must not call any function on the
+// handle, and must not wait for the thread that calls `viewer_ptz_free`, which
+// waits for the thread `on_event` runs on.
+typedef struct {
+  // Passed back to every callback. It is used from the worker thread, so
+  // what it points to must tolerate that.
+  void *user_data;
+  // Reports an event, one of the `VIEWER_PTZ_EVENT_*` values (an unknown
+  // value is a kind added later; ignore it). `message` is a NUL-terminated
+  // UTF-8 string, or NULL, valid only during the call.
+  void (*on_event)(void *user_data, int32_t kind, const char *message);
+  // Called once, after the last event, when the handle is freed, to
+  // release `user_data`. It runs on the thread that called
+  // `viewer_ptz_free`.
+  void (*destroy)(void *user_data);
+} ViewerPtzCallbacks;
 
 #ifdef __cplusplus
 extern "C" {
@@ -621,6 +689,97 @@ ViewerStatus viewer_stream_stop(ViewerStream *stream);
 // `stream` must be NULL or a handle from `viewer_stream_start` that has not
 // been freed, and it must not be used afterwards.
 void viewer_stream_free(ViewerStream *stream);
+
+// Starts controlling pan and tilt of `profile_token` on `camera`, and stores
+// the handle in `*out`.
+//
+// The worker connects to the camera with the camera's address, username and
+// password straight away, and reports whether the profile supports pan and
+// tilt through `callbacks`. `camera` is typically one read from
+// `viewer_camera_list_get`, and is filled in as for `viewer_library_add`
+// (every string non-NULL, `""` when empty). Only its `id`, `address`,
+// `username` and `password` are used; they are copied during the call, as is
+// the `callbacks` table. `profile_token` NULL means the camera's
+// `selected_profile`, which then must not be NULL. To control another camera
+// or profile, free the handle and create a new one.
+//
+// `user_data` must stay valid until the handle is freed, when `destroy` (if
+// set) is called. On failure `*out` is set to NULL, `destroy` is not called
+// and the caller still owns `user_data`.
+//
+// # Safety
+//
+// `out` must be NULL or point to memory valid for writing one pointer.
+// `camera` must be NULL or a valid `ViewerCamera`, `profile_token` NULL or a
+// NUL-terminated string, and `callbacks` NULL or a valid
+// `ViewerPtzCallbacks`, all for the duration of the call.
+ViewerStatus viewer_ptz_new(const ViewerCamera *camera,
+                            const char *profile_token,
+                            const ViewerPtzCallbacks *callbacks,
+                            ViewerPtz **out);
+
+// Asks a moving camera to stop, ends the worker thread and calls `destroy`.
+// NULL is accepted and ignored.
+//
+// It waits for the worker, which waits up to three seconds for a moving
+// camera to acknowledge the stop; call `viewer_ptz_stop` earlier, or free the
+// handle off the UI thread, if that matters. Events can still arrive while it
+// runs, but none once it returns. If the camera does not acknowledge the
+// stop, it stops by itself when its movement times out, and other viewers
+// wait for that. It must not be called from a callback.
+//
+// # Safety
+//
+// `ptz` must be NULL or a handle from `viewer_ptz_new` that has not been
+// freed, and it must not be used afterwards.
+void viewer_ptz_free(ViewerPtz *ptz);
+
+// Stores in `*out_support` whether the profile supports pan and tilt, as one
+// of `VIEWER_PTZ_SUPPORT_UNKNOWN` (the camera has not answered yet),
+// `VIEWER_PTZ_SUPPORT_YES` and `VIEWER_PTZ_SUPPORT_NO`. It is the state the
+// last `PAN_TILT_SUPPORTED` or `PAN_TILT_UNSUPPORTED` event reported.
+//
+// Zoom is not part of the control: the viewer core drives pan and tilt only.
+//
+// # Safety
+//
+// `ptz` must be NULL or a live handle, and `out_support` NULL or point to
+// memory valid for writing an `int32_t`.
+ViewerStatus viewer_ptz_support(ViewerPtz *ptz, int32_t *out_support);
+
+// Starts moving the camera continuously. `pan` (negative is left) and `tilt`
+// (negative is down) are speeds from -1.0 to 1.0; `0, 0` stops. The camera
+// keeps moving until `viewer_ptz_stop`, a new direction or `viewer_ptz_free`:
+// the library renews the movement before the camera's own timeout ends it.
+//
+// The call returns at once. A profile without pan and tilt, a camera that
+// refuses, or another viewer holding the camera is reported through the
+// callbacks, not here. Directions set here and by `viewer_ptz_set_arrow` replace each
+// other; the latest wins.
+//
+// # Safety
+//
+// `ptz` must be NULL or a live handle.
+ViewerStatus viewer_ptz_move(ViewerPtz *ptz, float pan, float tilt);
+
+// Stops the camera, and forgets any held arrows. The call returns at once.
+// Other viewers may move the camera once it acknowledges the stop; if it does
+// not, it stops by itself when its movement times out, and they wait for that.
+//
+// # Safety
+//
+// `ptz` must be NULL or a live handle.
+ViewerStatus viewer_ptz_stop(ViewerPtz *ptz);
+
+// Records that an arrow key went down (`pressed` non-zero) or up, and steers
+// the camera at half speed the way the GTK app does: opposite arrows cancel
+// and diagonals combine. `arrow` is one of `VIEWER_PTZ_ARROW_*`. Repeating a
+// state, such as key auto-repeat, does nothing.
+//
+// # Safety
+//
+// `ptz` must be NULL or a live handle.
+ViewerStatus viewer_ptz_set_arrow(ViewerPtz *ptz, int32_t arrow, uint8_t pressed);
 
 #ifdef __cplusplus
 }  // extern "C"
