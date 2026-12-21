@@ -11,10 +11,23 @@ struct OnvifViewerApp: App {
         }
     }
 
+    private static let isUnderTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
     var body: some Scene {
         Window("ONVIF Viewer", id: "main") {
-            ContentView()
-                .frame(minWidth: 640, minHeight: 400)
+            Group {
+                if Self.isUnderTest {
+                    // The unit tests host themselves in the app; keep the real library closed.
+                    EmptyView()
+                } else if CoreInfo.abiMatches {
+                    ContentView()
+                } else {
+                    Text("The core library does not match this app (ABI \(CoreInfo.abiVersion), expected \(CoreInfo.headerAbiVersion)).")
+                        .foregroundStyle(.red)
+                        .padding()
+                }
+            }
+            .frame(minWidth: 640, minHeight: 400)
         }
         .defaultSize(width: 900, height: 600)
     }
