@@ -110,7 +110,12 @@ fn compile_and_run(cc: &str, build: &Build, name: &str, link_args: &[String]) {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let run = Command::new(&program).output().unwrap();
+    // The program keeps its camera library in a directory of its own.
+    let library_dir = tempfile::tempdir().unwrap();
+    let run = Command::new(&program)
+        .arg(library_dir.path())
+        .output()
+        .unwrap();
     assert!(
         run.status.success(),
         "C smoke test failed:\n{}",

@@ -21,9 +21,24 @@
 #define VIEWER_H
 
 #include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 
 // The version of this C ABI. See crates/ffi/README.md for when it changes.
 #define VIEWER_ABI_VERSION 1
+
+// What a secret store callback returns: the operation succeeded. For `get_secret`,
+// the value was delivered with `viewer_secret_reply_value`.
+#define VIEWER_SECRET_OK 0
+
+// What `get_secret` returns when it found no secret under the key. `delete_secret` also
+// accepts it, and treats a missing secret as already removed.
+#define VIEWER_SECRET_NOT_FOUND 1
+
+// What a callback returns when the platform store failed, for example because
+// it is locked. `viewer_secret_reply_error` can say why. Any value other than
+// the two above is also a failure.
+#define VIEWER_SECRET_FAILED 2
 
 // The outcome of a call that can fail.
 enum ViewerStatus
@@ -40,6 +55,9 @@ enum ViewerStatus
   // Rust code panicked. The panic was contained; the handle involved
   // should be freed and not used again.
   VIEWER_STATUS_PANIC = 3,
+  // The camera library or the host's secret store failed; the message from
+  // `viewer_last_error` says why.
+  VIEWER_STATUS_STORAGE = 4,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -49,11 +67,114 @@ typedef int32_t ViewerStatus;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// The cameras `viewer_library_list` read, in ascending ID order.
+//
+// Release it with `viewer_camera_list_free`. It holds passwords, so free it
+// as soon as it is not needed. The library does not overwrite the memory when
+// it frees it.
+typedef struct ViewerCameraList ViewerCameraList;
+
 // An opaque handle to the viewer core.
 //
 // Create it with `viewer_core_new` and release it with
 // `viewer_core_free`. It is not thread safe.
 typedef struct ViewerCore ViewerCore;
+
+// An opaque handle to an open camera library.
+//
+// Create it with `viewer_library_open` and release it with
+// `viewer_library_free`. It is not thread safe.
+typedef struct ViewerLibrary ViewerLibrary;
+
+// Where a secret store callback delivers its answer. It is valid only until
+// the callback returns.
+typedef struct ViewerSecretReply ViewerSecretReply;
+
+// One media profile of a camera.
+//
+// As returned by the library, every string stays valid until the list that
+// holds it is freed. As passed in, strings are copied during the call.
+typedef struct {
+  // The ONVIF profile token. Never NULL.
+  const char *token;
+  // A display name. Never NULL.
+  const char *name;
+  // Frame size in pixels, 0 when unknown.
+  uint32_t width;
+  uint32_t height;
+  // Video codec such as `"H264"`, or NULL when unknown.
+  const char *codec;
+  // Audio codec, or NULL when the profile has no audio.
+  const char *audio_codec;
+} ViewerProfile;
+
+// One camera of the library.
+//
+// It is both what the library returns (borrowed from a `ViewerCameraList`,
+// valid until that list is freed) and what the host passes to
+// `viewer_library_add` and `viewer_library_update` (copied during the call).
+// The password is a secret: the host should not log or keep it longer than
+// it needs.
+//
+// Required strings are never NULL when returned and must not be NULL when
+// passed in; use `""` for an empty value.
+typedef struct {
+  // The camera's identifier. Ignored by `viewer_library_add`, which assigns
+  // one.
+  uint64_t id;
+  const char *name;
+  // A host name or HTTP(S) URL, without credentials, query or fragment.
+  const char *address;
+  const char *username;
+  // The password from the secret store; `""` when `needs_credentials`.
+  const char *password;
+  const char *model;
+  const char *serial;
+  // The token of the selected profile, or NULL for none.
+  const char *selected_profile;
+  // `profile_count` profiles. May be NULL when the count is 0.
+  const ViewerProfile *profiles;
+  size_t profile_count;
+  // A flag, 0 or 1, stored in one byte so that every language lays the
+  // struct out the same way (a C# caller must not marshal it as a 4-byte
+  // BOOL). On input, any non-zero value means set.
+  //
+  // The secret store has no password for this camera, so `password` is
+  // empty. Pass the value back unchanged when saving other changes, and
+  // `false` together with the new password once the user supplies one.
+  uint8_t needs_credentials;
+  // A flag like `needs_credentials`. The saved address no longer validates. The camera can still be edited
+  // or removed; saving it fails until the address is valid. Ignored when
+  // passed in.
+  uint8_t invalid_address;
+} ViewerCamera;
+
+// The native app's secret store, as a table of callbacks.
+//
+// `get_secret`, `set_secret` and `delete_secret` are required; `destroy` may be NULL. Keys and
+// secrets are NUL-terminated UTF-8 strings that are valid only during the
+// callback; copy what must be kept. Callbacks run synchronously on the thread
+// that called the `viewer_library_*` function and must not call back into the
+// same library handle. They may be called from any `viewer_library_*`
+// function that touches cameras, and also while the library is opened.
+typedef struct {
+  // Passed back to every callback.
+  void *user_data;
+  // Looks up the secret saved under `key`. On success call
+  // `viewer_secret_reply_value` with it and return `VIEWER_SECRET_OK`; if
+  // there is none, return `VIEWER_SECRET_NOT_FOUND`.
+  int32_t (*get_secret)(void *user_data, const char *key, ViewerSecretReply *reply);
+  // Saves `secret` under `key`, replacing any previous secret.
+  int32_t (*set_secret)(void *user_data,
+                        const char *key,
+                        const char *secret,
+                        ViewerSecretReply *reply);
+  // Removes the secret saved under `key`. Removing a missing secret
+  // succeeds.
+  int32_t (*delete_secret)(void *user_data, const char *key, ViewerSecretReply *reply);
+  // Called once, when the library handle is freed, to release `user_data`.
+  void (*destroy)(void *user_data);
+} ViewerSecretStore;
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,6 +226,139 @@ void viewer_core_free(ViewerCore *core);
 // `core` must be NULL or a live handle from `viewer_core_new`, and
 // `out_millis` must be NULL or point to memory valid for writing a `uint64_t`.
 ViewerStatus viewer_core_next_reconnect_delay_ms(ViewerCore *core, uint64_t *out_millis);
+
+// Delivers the secret a `get_secret` callback found. The library copies `value`.
+//
+// # Safety
+//
+// `reply` must be NULL or the reply passed to the running callback, and
+// `value` NULL or a NUL-terminated string.
+ViewerStatus viewer_secret_reply_value(ViewerSecretReply *reply, const char *value);
+
+// Describes why a callback failed, for `viewer_last_error`. The library
+// copies `message`. Never put a secret in it.
+//
+// # Safety
+//
+// As for `viewer_secret_reply_value`.
+ViewerStatus viewer_secret_reply_error(ViewerSecretReply *reply, const char *message);
+
+// Returns how many cameras the list holds; 0 for NULL.
+//
+// # Safety
+//
+// `list` must be NULL or a live list from `viewer_library_list`.
+size_t viewer_camera_list_len(const ViewerCameraList *list);
+
+// Returns the camera at `index`, or NULL for NULL or an index out of range.
+//
+// The camera is borrowed from the list: do not free it, and do not use it
+// after the list is freed.
+//
+// # Safety
+//
+// `list` must be NULL or a live list from `viewer_library_list`.
+const ViewerCamera *viewer_camera_list_get(const ViewerCameraList *list, size_t index);
+
+// Releases a list from `viewer_library_list` and every camera borrowed from
+// it. NULL is accepted and ignored.
+//
+// # Safety
+//
+// `list` must be NULL or a list that has not been freed, and neither it nor
+// anything borrowed from it may be used afterwards.
+void viewer_camera_list_free(ViewerCameraList *list);
+
+// Opens the camera library in the directory `path`, creating it when it does
+// not exist, and stores the handle in `*out`.
+//
+// Camera details are kept in a database inside `path`. Passwords never touch
+// the disk: they are read from and written to `secrets`. The library copies
+// the table, so it need not outlive the call; `user_data` must stay valid
+// until the handle is freed, when `destroy` (if set) is called.
+//
+// On success `*out` owns the handle and must be released with
+// `viewer_library_free`. On failure `*out` is set to NULL, `destroy` is not
+// called and the caller still owns `user_data`.
+//
+// `path` is a NUL-terminated UTF-8 path to a directory dedicated to this
+// library, such as `Application Support/<app>/library`, never a shared
+// folder: the library creates its database and lock files there and, if the
+// directory is readable by other users, restricts it to the current user.
+// Two processes may open the same directory; they take turns using it through
+// a lock file, so a secret store callback must not wait for another thread or
+// process that is using the same directory.
+//
+// # Safety
+//
+// `out` must be NULL or point to memory valid for writing one pointer. `path`
+// must be NULL or a NUL-terminated string, and `secrets` NULL or point to a
+// valid `ViewerSecretStore` for the duration of the call.
+ViewerStatus viewer_library_open(const char *path,
+                                 const ViewerSecretStore *secrets,
+                                 ViewerLibrary **out);
+
+// Releases a handle from `viewer_library_open` and calls the secret store's
+// `destroy`. NULL is accepted and ignored.
+//
+// # Safety
+//
+// `library` must be NULL or a handle that has not been freed, and it must
+// not be used afterwards.
+void viewer_library_free(ViewerLibrary *library);
+
+// Reads every camera, with its password from the secret store, into a list
+// stored in `*out`, ordered by ID.
+//
+// A camera whose password is missing from the secret store is still listed,
+// with `needs_credentials` set. If the secret store itself fails, the call
+// fails and returns no cameras, so a retry can recover every password.
+//
+// On success `*out` owns the list and must be released with
+// `viewer_camera_list_free`. On failure `*out` is set to NULL.
+//
+// # Safety
+//
+// `library` must be NULL or a live handle, and `out` NULL or point to memory
+// valid for writing one pointer.
+ViewerStatus viewer_library_list(ViewerLibrary *library, ViewerCameraList **out);
+
+// Adds a camera and stores its new ID in `*out_id`. The library assigns the
+// ID; `camera->id` is ignored.
+//
+// The address must be a host or an HTTP(S) URL without credentials, query or
+// fragment. If another process added a camera meanwhile and the ID was
+// taken, the call fails and a retry picks a fresh one. `*out_id` is written
+// only on success.
+//
+// # Safety
+//
+// `library` must be NULL or a live handle, `camera` NULL or a valid
+// `ViewerCamera` (strings, profiles) and `out_id` NULL or point to memory
+// valid for writing a `uint64_t`.
+ViewerStatus viewer_library_add(ViewerLibrary *library,
+                                const ViewerCamera *camera,
+                                uint64_t *out_id);
+
+// Replaces the camera whose ID is `camera->id` with `camera`. Fails if there
+// is no such camera.
+//
+// To change details but keep the password, pass the password and
+// `needs_credentials` exactly as `viewer_library_list` returned them.
+//
+// # Safety
+//
+// `library` must be NULL or a live handle, and `camera` NULL or a valid
+// `ViewerCamera` (strings, profiles).
+ViewerStatus viewer_library_update(ViewerLibrary *library, const ViewerCamera *camera);
+
+// Removes the camera with `id`, and its password from the secret store.
+// Removing a camera that does not exist succeeds.
+//
+// # Safety
+//
+// `library` must be NULL or a live handle.
+ViewerStatus viewer_library_remove(ViewerLibrary *library, uint64_t id);
 
 #ifdef __cplusplus
 }  // extern "C"

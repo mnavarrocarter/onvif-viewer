@@ -53,7 +53,12 @@ P/Invoke against the shared library with the same signatures.
 - **Versioning.** `viewer_abi_version()` returns `VIEWER_ABI_VERSION`. It
   increases on every change that breaks existing callers (removing or reshaping
   a function or struct, changing a status value's meaning). Adding functions
-  does not change it. `viewer_version()` is the package version, for display.
+  does not change it, and neither does a new `ViewerStatus` value (callers
+  must treat an unknown status as a failure). The structs a caller fills in or
+  reads field by field (`ViewerCamera`, `ViewerProfile`, `ViewerSecretStore`; flags in them are one
+  byte, so a C# caller marshals them as `byte`/`U1`)
+  have a fixed layout: adding, removing or reordering a field changes it, so
+  that bumps the version. `viewer_version()` is the package version, for display.
 - **Status and errors.** Fallible functions return a `ViewerStatus`. Results
   come back through out-parameters, which are written only on success, except
   that a handle out-parameter is set to NULL on failure. Each fallible function
@@ -77,9 +82,63 @@ P/Invoke against the shared library with the same signatures.
   the matching `viewer_*_free`, which accepts NULL. A handle is not thread
   safe: use it from one thread at a time, or serialize access.
 
+## Camera library and credentials
+
+`viewer_library_open(path, &secrets, &library)` opens the camera library kept
+in the directory `path` (created if missing), the same store the GTK app uses.
+Camera details live in a SQLite database there; **passwords never touch the
+disk**. The app supplies its platform secret store (Keychain, Credential
+Manager) as a `ViewerSecretStore`: `get_secret`, `set_secret` and
+`delete_secret` callbacks plus a `user_data` pointer and an optional `destroy`
+that runs when the library handle is freed. A callback answers with
+`VIEWER_SECRET_OK`, `VIEWER_SECRET_NOT_FOUND` (`get_secret`, and `delete_secret`
+treats it as success) or `VIEWER_SECRET_FAILED`. It hands a found secret back
+with `viewer_secret_reply_value` and can explain a failure with
+`viewer_secret_reply_error`; the library copies both, so the app keeps
+ownership of its own memory. A failure reaches the app as
+`VIEWER_STATUS_STORAGE` with the message in `viewer_last_error()`.
+
+```c
+ViewerSecretStore secrets = {my_keychain, get_secret, set_secret, delete_secret, NULL};
+ViewerLibrary *library = NULL;
+viewer_library_open("/path/to/library", &secrets, &library);
+
+ViewerCameraList *list = NULL;
+viewer_library_list(library, &list);
+for (size_t i = 0; i < viewer_camera_list_len(list); i++) {
+    const ViewerCamera *camera = viewer_camera_list_get(list, i);
+    /* camera->name, camera->address, camera->password, ... */
+}
+viewer_camera_list_free(list);
+viewer_library_free(library);
+```
+
+- **Ownership.** A `ViewerCamera` read from a list, and everything it points
+  to, is borrowed from the list and valid until `viewer_camera_list_free`.
+  Cameras passed to `viewer_library_add` and `viewer_library_update` are
+  copied during the call. Free a list as soon as you are done: it holds
+  passwords.
+- **Threads.** The library starts no threads and sends no notifications.
+  Every call, and every secret store callback it triggers, runs synchronously
+  on the calling thread, so after a change the app simply lists again. Callbacks
+  must not call back into the same library handle, and must not wait for
+  another thread or process using the same library directory (calls hold a
+  lock file while they run callbacks); if the app moves a handle
+  between threads, its callbacks must tolerate running on the new one.
+- **Directory.** Give each library a directory of its own: the library puts
+  its database and lock files there and restricts it to the current user.
+  Freed lists and replies are not overwritten with zeros.
+- **IDs.** `viewer_library_add` assigns the ID and returns it. If another
+  process added a camera first, the add can fail once with
+  `VIEWER_STATUS_STORAGE`; call it again.
+- **Missing passwords.** A camera whose secret is gone is listed with
+  `needs_credentials` set and an empty password; pass that flag back unchanged
+  when saving other edits, and clear it when saving a new password.
+
 ## Changing the C API
 
-Edit the `extern "C"` items in `src/lib.rs`, then regenerate the header:
+Edit the `extern "C"` items in `src/lib.rs` and the modules it declares
+(`src/library.rs`), then regenerate the header:
 
 ```sh
 crates/ffi/scripts/header.sh update
@@ -98,4 +157,6 @@ which uses cbindgen as a library, so there is nothing extra to install. Bump
   the system C compiler (`CC`, default `cc`), links the shared library and runs
   it. It is skipped when no C compiler is found, unless `CI` is set, where a
   missing compiler fails the test. `CC` must name a single executable.
+- `tests/library.rs` drives the camera library through the exported functions
+  with an in-memory secret store implemented as a callback table.
 - `tests/header.rs` is the header drift check.
