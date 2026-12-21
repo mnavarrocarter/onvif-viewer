@@ -260,7 +260,8 @@ typedef int32_t ViewerRecordingErrorCode;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
-// The cameras `viewer_library_list` read, in ascending ID order.
+// The cameras `viewer_library_list` read, in ascending ID order, or the one
+// camera a `viewer_camera_probe` found.
 //
 // Release it with `viewer_camera_list_free`. It holds passwords, so free it
 // as soon as it is not needed. The library does not overwrite the memory when
@@ -284,6 +285,13 @@ typedef struct ViewerLibrary ViewerLibrary;
 // Create it with `viewer_ptz_new` and release it with `viewer_ptz_free`. Its
 // functions are not thread safe: use them from one thread at a time.
 typedef struct ViewerPtz ViewerPtz;
+
+// An opaque handle to a running or finished camera query.
+//
+// Release it with `viewer_request_free`, which cancels a query that has not
+// finished. Its functions are not thread safe: use them from one thread at a
+// time.
+typedef struct ViewerRequest ViewerRequest;
 
 // Where a secret store callback delivers its answer. It is valid only until
 // the callback returns.
@@ -549,6 +557,49 @@ typedef struct {
   ViewerRecordingStatusCallback on_status;
 } ViewerRecordingConfig;
 
+// How the library reports the outcome of `viewer_stream_uri_resolve`.
+//
+// `on_done` is required; `destroy` may be NULL. `on_done` runs once, on a
+// thread the library owns, never on the caller's, and it can run before
+// `viewer_stream_uri_resolve` returns, so `user_data` must be usable from the
+// start. It must not call any function on the request, and must not wait for
+// the thread that calls `viewer_request_free`.
+typedef struct {
+  // Passed back to the callbacks. It is used from the request's thread, so
+  // what it points to must tolerate that.
+  void *user_data;
+  // Reports the outcome. `status` is `VIEWER_STATUS_OK` or
+  // `VIEWER_STATUS_FAILED`. On success `uri` is an owned RTSP URI, which
+  // the callback must release with `viewer_string_free` (on any thread) and
+  // `message` is NULL. On failure `uri` is NULL and `message`, valid only
+  // during the call, says why.
+  void (*on_done)(void *user_data, ViewerStatus status, char *uri, const char *message);
+  // Called once, after `on_done` or after a cancelled request is freed, to
+  // release `user_data`. It runs on the thread that called
+  // `viewer_request_free`.
+  void (*destroy)(void *user_data);
+} ViewerStreamUriCallbacks;
+
+// How the library reports the outcome of `viewer_camera_probe`.
+//
+// The rules of `ViewerStreamUriCallbacks` apply, with `list` in place of
+// `uri`.
+typedef struct {
+  // Passed back to the callbacks. It is used from the request's thread.
+  void *user_data;
+  // Reports the outcome. `status` is `VIEWER_STATUS_OK` or
+  // `VIEWER_STATUS_FAILED`. On success `list` is an owned list of exactly
+  // one camera, which the callback must release with
+  // `viewer_camera_list_free` (on any thread) and `message` is NULL. On
+  // failure `list` is NULL and `message`, valid only during the call, says
+  // why.
+  void (*on_done)(void *user_data, ViewerStatus status, ViewerCameraList *list, const char *message);
+  // Called once, after `on_done` or after a cancelled request is freed, to
+  // release `user_data`. It runs on the thread that called
+  // `viewer_request_free`.
+  void (*destroy)(void *user_data);
+} ViewerProbeCallbacks;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -633,12 +684,12 @@ size_t viewer_camera_list_len(const ViewerCameraList *list);
 // `list` must be NULL or a live list from `viewer_library_list`.
 const ViewerCamera *viewer_camera_list_get(const ViewerCameraList *list, size_t index);
 
-// Releases a list from `viewer_library_list` and every camera borrowed from
+// Releases a list from `viewer_library_list` or a probe result and every camera borrowed from
 // it. NULL is accepted and ignored.
 //
 // # Safety
 //
-// `list` must be NULL or a list that has not been freed, and neither it nor
+// `list` must be NULL or a list from this library that has not been freed, and neither it nor
 // anything borrowed from it may be used afterwards.
 void viewer_camera_list_free(ViewerCameraList *list);
 
@@ -951,6 +1002,95 @@ ViewerStatus viewer_stream_stop_recording(ViewerStream *stream,
 // `out` must be NULL or point to memory valid for writing one
 // `ViewerRecordingStatus`.
 ViewerStatus viewer_stream_recording_status(ViewerStream *stream, ViewerRecordingStatus *out);
+
+// Releases a request from `viewer_stream_uri_resolve` or
+// `viewer_camera_probe`, and calls the callbacks' `destroy`. NULL is accepted
+// and ignored.
+//
+// A request that has not finished is cancelled: `on_done` then never runs. If
+// `on_done` is running, this waits for it to return. When this returns, no
+// callback runs again. It must not be called from a callback.
+//
+// # Safety
+//
+// `request` must be NULL or a handle that has not been freed, and it must not
+// be used afterwards.
+void viewer_request_free(ViewerRequest *request);
+
+// Releases a string this library returned as owned, such as the stream URI
+// `viewer_stream_uri_resolve` delivers. NULL is accepted and ignored.
+//
+// The string may hold credentials: it is not overwritten when freed.
+//
+// # Safety
+//
+// `string` must be NULL or an owned string from this library that has not
+// been freed, and it must not be used afterwards. Never pass anything else,
+// and never free such a string with the caller's `free`.
+void viewer_string_free(char *string);
+
+// Asks `camera` over ONVIF for the RTSP URI of `profile_token`, and stores
+// the request handle in `*out`.
+//
+// The call returns at once. The library connects to the camera with its
+// address, username and password (filled in as for `viewer_library_add`,
+// typically a `ViewerCamera` borrowed from a list, like `viewer_ptz_new`) and
+// delivers the URI, or the reason it could not, through `callbacks`. Only
+// the camera's `address`, `username`, `password` and `selected_profile` are
+// used; they are copied during the call, as is the `callbacks` table.
+// `profile_token` NULL means the camera's `selected_profile`, which then must
+// not be NULL.
+//
+// The URI is the one the camera reports, with its host replaced by the
+// camera's address when they differ. The library does not add the username
+// and password to it: pass them to `viewer_stream_start` in its config. A
+// camera may still put credentials in the URI, so do not log it.
+//
+// `user_data` must stay valid until the request is freed, when `destroy` (if
+// set) is called. On failure `*out` is set to NULL, `destroy` is not called
+// and the caller still owns `user_data`. Free the request with
+// `viewer_request_free` once done, also after `on_done` has run.
+//
+// # Safety
+//
+// `out` must be NULL or point to memory valid for writing one pointer.
+// `camera` must be NULL or a valid `ViewerCamera`, `profile_token` NULL or a
+// NUL-terminated string, and `callbacks` NULL or a valid
+// `ViewerStreamUriCallbacks`, all for the duration of the call.
+ViewerStatus viewer_stream_uri_resolve(const ViewerCamera *camera,
+                                       const char *profile_token,
+                                       const ViewerStreamUriCallbacks *callbacks,
+                                       ViewerRequest **out);
+
+// Connects to the camera at `address` over ONVIF and reads its device
+// information and media profiles, so that an add-camera screen can fill in
+// the model, serial number and profiles before saving. The request handle is
+// stored in `*out`.
+//
+// The call returns at once. The outcome arrives through `callbacks`: a
+// `ViewerCameraList` holding one camera, to pass to `viewer_library_add`
+// (after choosing a `name`, which starts as the manufacturer and model, and
+// a `selected_profile`, which starts as the first profile). Its `id` is 0,
+// `address`, `username` and `password` are the ones passed in, `model` and
+// `serial` come from the camera, and `profiles` carry the token, name,
+// resolution and codecs of every profile the camera reports.
+//
+// `address` is a host name or HTTP(S) URL, as for `viewer_library_add`;
+// nothing is saved. `user_data` must stay valid until the request is freed,
+// when `destroy` (if set) is called. On failure `*out` is set to NULL,
+// `destroy` is not called and the caller still owns `user_data`.
+//
+// # Safety
+//
+// `out` must be NULL or point to memory valid for writing one pointer.
+// `address`, `username` and `password` must be NULL or NUL-terminated
+// strings, and `callbacks` NULL or a valid `ViewerProbeCallbacks`, all for
+// the duration of the call.
+ViewerStatus viewer_camera_probe(const char *address,
+                                 const char *username,
+                                 const char *password,
+                                 const ViewerProbeCallbacks *callbacks,
+                                 ViewerRequest **out);
 
 #ifdef __cplusplus
 }  // extern "C"

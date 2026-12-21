@@ -244,6 +244,45 @@ viewer_ptz_free(ptz);
   waits and `_BUSY` is reported once; it starts when the other viewer stops or
   its movement times out. Another process is not arbitrated.
 
+## Stream URI and probing a camera
+
+A saved camera has only its ONVIF address, so the RTSP URL for
+`viewer_stream_start` comes from the camera. Two calls ask it. Both talk to the
+network, so neither blocks the caller: each returns a `ViewerRequest` at once
+and reports through a callback.
+
+```c
+ViewerStreamUriCallbacks callbacks = {my_ui, on_uri, NULL};
+ViewerRequest *request = NULL;
+viewer_stream_uri_resolve(camera, NULL /* camera->selected_profile */, &callbacks, &request);
+/* on_uri(user_data, status, uri, message) runs later, on another thread.
+   Keep the request until then; freeing it earlier cancels the query. */
+viewer_request_free(request);   /* after on_uri ran, or to cancel */
+```
+
+- **Stream URI.** `viewer_stream_uri_resolve(camera, profile_token, &callbacks,
+  &request)` takes the camera like `viewer_ptz_new` does (its `address`,
+  `username`, `password` and `selected_profile`; NULL `profile_token` means the
+  selected profile). On success `on_done` gets an owned `uri`, which it must
+  release with `viewer_string_free`. The library does not put the credentials
+  in the URI: pass them to `viewer_stream_start` in its config.
+- **Probe.** `viewer_camera_probe(address, username, password, &callbacks,
+  &request)` connects over ONVIF and delivers a `ViewerCameraList` of one
+  camera, to free with `viewer_camera_list_free`: the model and serial number
+  from the camera, every profile with its codec and resolution, the first
+  profile as `selected_profile`, the name as manufacturer and model, and `id` 0.
+  An add-camera screen shows it, lets the user adjust it and passes the camera
+  to `viewer_library_add`. Nothing is saved by the probe.
+- **Failures.** `on_done` reports `VIEWER_STATUS_FAILED` with a message when
+  the camera cannot be reached, refuses the credentials or answers badly. A bad
+  argument fails the starting call itself, with `viewer_last_error` set.
+- **Threads.** Each request owns one thread with its own runtime. `on_done`
+  runs once on that thread, not the caller's, and can run before the starting
+  call returns, so a UI must hand the result to its own thread without
+  waiting. Always free the request, also after `on_done` ran: that calls
+  `destroy`. Freeing one that has not finished cancels it and `on_done` never
+  runs. It waits for the thread, so do not call it from `on_done`.
+
 ## Recording
 
 `viewer_stream_start_recording` copies what a running stream session receives
@@ -344,6 +383,8 @@ which uses cbindgen as a library, so there is nothing extra to install. Bump
   reconnecting, credentials, and that no callback runs after stop returns.
 - `tests/ptz.rs` drives the PTZ control through the exported functions against
   a fake ONVIF camera on a local socket.
+- `tests/resolve.rs` drives the stream URI and probe calls against a fake ONVIF
+  camera: results, profile selection, failures, cancelling and argument errors.
 - `tests/recording.rs` records the same synthetic camera through the recording
   functions and checks the files: a small reader of the Matroska structure
   (Segment size, Duration, Cues, the first block a keyframe, track and block

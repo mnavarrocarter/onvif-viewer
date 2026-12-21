@@ -35,6 +35,9 @@
 //!   credential hand-off to the host's secret store.
 //! * **PTZ.** The `ptz` module controls a camera's pan and tilt and reports
 //!   asynchronous results through a callback table.
+//! * **Camera queries.** The `resolve` module asks a camera over ONVIF for its
+//!   RTSP stream URI or for its device information and profiles. Each runs
+//!   in the background and reports through a callback.
 //! * **Handles.** Opaque pointers are created by a `viewer_*_new` function
 //!   and released exactly once by the matching `viewer_*_free`, which accepts
 //!   NULL. A handle is not thread safe: use it from one thread at a time.
@@ -54,6 +57,8 @@ mod ptz;
 pub use ptz::*;
 mod recorder;
 pub use recorder::*;
+mod resolve;
+pub use resolve::*;
 
 /// The version of this C ABI. See crates/ffi/README.md for when it changes.
 pub const VIEWER_ABI_VERSION: u32 = 1;
