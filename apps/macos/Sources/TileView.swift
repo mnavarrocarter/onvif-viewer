@@ -5,13 +5,17 @@ import SwiftUI
 struct TileView: View {
     @ObservedObject var tile: TileModel
     @ObservedObject var player: PlayerModel
+    @ObservedObject var input: SurfaceInput
     let width: CGFloat
     let height: CGFloat
     let expand: () -> Void
+    @FocusState private var focus: SurfaceFocus?
+    @State private var controlsHeight: CGFloat = 0
 
     init(tile: TileModel, width: CGFloat, height: CGFloat, expand: @escaping () -> Void) {
         self.tile = tile
         self.player = tile.player
+        self.input = tile.input
         self.width = width
         self.height = height
         self.expand = expand
@@ -19,11 +23,19 @@ struct TileView: View {
 
     var body: some View {
         ZStack {
-            VideoArea(tile: tile, player: player, expand: expand)
+            VideoArea(tile: tile, player: player, input: input, controlsHeight: controlsHeight, focus: $focus, expand: expand)
+            ZoomBadge(input: input, renderer: player.renderer, declaredAspect: tile.camera.tileRatio)
+            SurfaceToast(input: input)
             VStack {
                 Spacer()
                 controls
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
             }
+        }
+        .surfaceKeys(input)
+        // The toggle turns off when the focus leaves the tile's video and buttons.
+        .onChange(of: focus) { _, focus in
+            if focus == nil { input.setOn(false) }
         }
         .frame(width: width, height: height)
         .background(.black)
@@ -45,11 +57,13 @@ struct TileView: View {
                     .disabled(tile.isCovered)
             }
             Spacer()
+            PtzToggleButton(input: input) { focus = .video }
             Button(action: expand) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                 .help("Expand")
                 .accessibilityLabel("Expand")
         }
         .buttonStyle(.borderless)
+        .focused($focus, equals: .controls)
         .controlSize(.small)
         .foregroundStyle(.white)
         .padding(.horizontal, 8)
@@ -60,25 +74,33 @@ struct TileView: View {
 
 /// The video area of a tile. A click opens the expanded view; a press that moves
 /// more than 4 points is a drag, not a click. It is a keyboard focus stop where
-/// Return or Space does what a click does.
+/// Return or Space does what a click does. While the tile's PTZ toggle is on a
+/// click does nothing: the toggle is for digital zoom and pan there.
 private struct VideoArea: View {
     @ObservedObject var tile: TileModel
     @ObservedObject var player: PlayerModel
+    @ObservedObject var input: SurfaceInput
+    let controlsHeight: CGFloat
+    var focus: FocusState<SurfaceFocus?>.Binding
     let expand: () -> Void
 
     var body: some View {
         ZStack {
-            VideoSurface(renderer: player.renderer)
+            VideoSurface(
+                renderer: player.renderer, zoom: input.zoom, declaredAspect: tile.camera.tileRatio, input: input,
+                controlsHeight: controlsHeight)
             StatusOverlay(state: player.state)
         }
         .overlay(alignment: .topLeading) { CameraNameLabel(text: CameraTitle.title(for: tile.camera)) }
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0).onEnded { drag in
-                if hypot(drag.translation.width, drag.translation.height) <= 4 { expand() }
+                if !input.isOn, hypot(drag.translation.width, drag.translation.height) <= 4 { expand() }
             })
         .focusable()
+        .focused(focus, equals: .video)
         .onKeyPress(keys: [.return, .space]) { _ in
+            if input.isOn { return .ignored }
             expand()
             return .handled
         }
@@ -87,7 +109,7 @@ private struct VideoArea: View {
         .accessibilityLabel(CameraTitle.title(for: tile.camera))
         .accessibilityValue(StatusIndicator(player.state).label)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { expand() }
+        .accessibilityAction { if !input.isOn { expand() } }
     }
 }
 

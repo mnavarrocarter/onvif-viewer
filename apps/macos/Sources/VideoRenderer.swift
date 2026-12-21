@@ -9,6 +9,35 @@ import CoreVideo
 final class VideoRenderer: @unchecked Sendable {
     nonisolated(unsafe) let layer = AVSampleBufferDisplayLayer()
     private let queue = DispatchQueue(label: "onvif-viewer.renderer")
+    private let lock = NSLock()
+    private var size: CGSize?
+    private var onPictureChange: (@Sendable () -> Void)?
+
+    /// Width over height of the picture being shown, nil while there is none. The
+    /// digital zoom needs it to know where the picture lies inside its view.
+    var pictureAspect: Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let size, size.width > 0, size.height > 0 else { return nil }
+        return size.width / size.height
+    }
+
+    /// Called (on any thread) when `pictureAspect` may have changed. One view
+    /// listens at a time.
+    func setPictureChangeHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        onPictureChange = handler
+        lock.unlock()
+    }
+
+    private func updateSize(_ new: CGSize?) {
+        lock.lock()
+        let changed = size != new
+        size = new
+        let handler = onPictureChange
+        lock.unlock()
+        if changed { handler?() }
+    }
 
     init() {
         layer.videoGravity = .resizeAspect
@@ -22,6 +51,7 @@ final class VideoRenderer: @unchecked Sendable {
     func show(_ pixelBuffer: CVPixelBuffer, isCurrent: @escaping @Sendable () -> Bool) {
         queue.async { [layer] in
             guard isCurrent() else { return }
+            self.updateSize(CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer)))
             if layer.status == .failed { layer.flush() }
             var format: CMVideoFormatDescription?
             guard CMVideoFormatDescriptionCreateForImageBuffer(
@@ -47,6 +77,9 @@ final class VideoRenderer: @unchecked Sendable {
 
     /// Drops the picture, so the view is blank apart from the status text.
     func clear() {
-        queue.async { [layer] in layer.flushAndRemoveImage() }
+        queue.async { [layer] in
+            layer.flushAndRemoveImage()
+            self.updateSize(nil)
+        }
     }
 }

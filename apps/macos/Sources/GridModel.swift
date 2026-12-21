@@ -12,6 +12,8 @@ final class GridModel: ObservableObject {
 
     @Published private(set) var page = Page.grid
     @Published private(set) var expandedPlayer: PlayerModel?
+    /// The expanded view's PTZ toggle, pan/tilt link and digital zoom.
+    @Published private(set) var expandedInput: SurfaceInput?
     /// Tiles in library order.
     @Published private(set) var tiles: [TileModel] = []
 
@@ -19,6 +21,9 @@ final class GridModel: ObservableObject {
     var makeConfig: (Camera) async throws -> StreamSession.Config = { _ in
         throw ViewerError(status: -1, message: "The camera library is not open.")
     }
+
+    /// How a surface opens its pan/tilt connection. Set by the window.
+    var openPtz: PtzOpen?
 
     private var windowVisible = true
     private var cameras: [Camera] = []
@@ -78,14 +83,25 @@ final class GridModel: ObservableObject {
         }
     }
 
+    private func ptzOpener() -> PtzOpen {
+        { [weak self] camera, profile, onEvent in
+            guard let open = self?.openPtz else { throw CancellationError() }
+            return try await open(camera, profile, onEvent)
+        }
+    }
+
     private static func config(_ model: GridModel?, for camera: Camera) async throws -> StreamSession.Config {
         guard let model else { throw CancellationError() }
         return try await model.makeConfig(camera)
     }
 
     private func makeTile(_ camera: Camera) -> TileModel {
-        let tile = TileModel(camera: camera) { [weak self] in try await Self.config(self, for: $0) }
+        let tile = TileModel(camera: camera, openPtz: ptzOpener(), makeConfig: { [weak self] in try await Self.config(self, for: $0) })
         tile.onChange = { [weak self] in self?.objectWillChange.send() }
+        // At most one tile's toggle is on.
+        tile.input.onTurnedOn = { [weak self, id = tile.id] in
+            self?.tiles.filter { $0.id != id }.forEach { $0.input.setOn(false) }
+        }
         tile.setGridShowing(gridShowing)
         return tile
     }
@@ -121,6 +137,10 @@ final class GridModel: ObservableObject {
         let previousPlayer = expandedPlayer
         let player = PlayerModel(camera: camera) { [weak self] in try await Self.config(self, for: camera) }
         player.onStateChange = { [weak self] _ in self?.objectWillChange.send() }
+        // Any view opening turns every tile's toggle off; the new view's starts off.
+        for tile in tiles { tile.input.setOn(false) }
+        let previousInput = expandedInput
+        expandedInput = SurfaceInput(camera: camera, open: ptzOpener())
         // Open the new view first.
         tile(for: camera.id)?.cover()
         player.play()
@@ -130,6 +150,7 @@ final class GridModel: ObservableObject {
         // Then close the old one.
         previousPlayer?.onStateChange = nil
         previousPlayer?.stop()
+        previousInput?.shutdown()
         if let previousID, !sameCamera || previousID != camera.id {
             tile(for: previousID)?.uncover()
         }
@@ -144,6 +165,8 @@ final class GridModel: ObservableObject {
         player?.onStateChange = nil
         player?.stop()
         expandedPlayer = nil
+        expandedInput?.shutdown()
+        expandedInput = nil
         page = .grid
         tile(for: id)?.uncover()
         setGrid(showing: gridShowing)
@@ -162,6 +185,17 @@ final class GridModel: ObservableObject {
     }
 
     private func setGrid(showing: Bool) {
-        for tile in tiles { tile.setGridShowing(showing) }
+        for tile in tiles {
+            tile.setGridShowing(showing)
+            // Hiding the grid turns every tile's toggle off.
+            if !showing { tile.input.setOn(false) }
+        }
+    }
+
+    /// A window that is not the active one receives no input: every toggle turns off.
+    func windowActiveChanged(_ active: Bool) {
+        guard !active else { return }
+        for tile in tiles { tile.input.setOn(false) }
+        expandedInput?.setOn(false)
     }
 }

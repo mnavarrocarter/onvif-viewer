@@ -197,7 +197,7 @@ private func failure(_ message: UnsafePointer<CChar>?, _ fallback: String) -> Vi
 
 /// Fills a `ViewerCamera` the way `viewer_library_add` expects (every string
 /// non-NULL) for the duration of `body`.
-private func withViewerCamera<R>(
+func withViewerCamera<R>(
     _ camera: Camera, password: String, profile: String,
     _ body: (inout ViewerCamera) -> R
 ) -> R {

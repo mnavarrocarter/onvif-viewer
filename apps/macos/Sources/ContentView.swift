@@ -78,9 +78,13 @@ struct ContentView: View {
             .accessibilityHidden(true)
         }
         .background(WindowVisibility(onChange: { grid.setWindowVisible($0) }, onClose: { grid.closeAll() }))
+        .background(WindowActivity { grid.windowActiveChanged($0) })
         .sheet(isPresented: $adding) { AddCameraSheet(model: model) }
         .task {
             grid.makeConfig = { [model] camera in try await model.streamConfig(for: camera) }
+            grid.openPtz = { [model] camera, profile, onEvent in
+                try await model.openPtz(camera: camera, profile: profile, onEvent: onEvent)
+            }
             await model.load()
         }
         .onChange(of: model.cameras, initial: true) { _, cameras in grid.sync(cameras: cameras) }
@@ -137,8 +141,8 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
             }
         case .loaded:
-            if let player = grid.expandedPlayer {
-                ExpandedView(player: player).id(player.camera.id)
+            if let player = grid.expandedPlayer, let input = grid.expandedInput {
+                ExpandedView(player: player, input: input).id(player.camera.id)
             } else {
                 GridView(grid: grid)
             }

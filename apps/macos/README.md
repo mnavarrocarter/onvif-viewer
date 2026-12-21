@@ -103,6 +103,14 @@ its own thread. The app does the rest:
   reconnecting, error, stopped, paused out of view) with its status texts; the core does
   the reconnecting.
 
+- `SurfaceInput.swift` is the input state of a tile or the expanded view: the PTZ toggle, the
+  pan/tilt link (`PtzLink.swift`, the toggle states of the UI spec) and the digital zoom
+  (`DigitalZoom.swift`: factor 1–8x, centre, wheel notches, drag). `PtzSession.swift` wraps
+  `viewer_ptz_*`: its events arrive on the core's thread and hop to the main queue, and the
+  handle is freed off the main thread. Digital zoom is only a display crop: `VideoViews.swift`
+  scales and moves the display layer inside a clipping layer on the GPU, and never calls the
+  camera. `SurfaceControls.swift` has the toggle button, the zoom badge and the key capture.
+
 Stopping is safe against the C callbacks: the session's `user_data` is released only after
 `viewer_stream_stop` returned, and pictures of a stopped session are cut off at once.
 
