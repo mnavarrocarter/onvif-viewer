@@ -46,6 +46,8 @@ use viewer_core::reconnect::Backoff;
 
 mod library;
 pub use library::*;
+mod frames;
+pub use frames::*;
 
 /// The version of this C ABI. See crates/ffi/README.md for when it changes.
 pub const VIEWER_ABI_VERSION: u32 = 1;
@@ -74,6 +76,9 @@ pub enum ViewerStatus {
     /// The camera library or the host's secret store failed; the message from
     /// `viewer_last_error` says why.
     Storage = 4,
+    /// The call was valid but the library could not carry it out, such as
+    /// when the operating system refused to start a thread.
+    Failed = 5,
 }
 
 thread_local! {

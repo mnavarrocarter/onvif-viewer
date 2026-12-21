@@ -2818,9 +2818,14 @@ dependencies = [
 name = "viewer-ffi"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "cbindgen",
  "onvif",
+ "recording",
+ "stream",
  "tempfile",
+ "tokio",
+ "url",
  "viewer-core",
 ]
 

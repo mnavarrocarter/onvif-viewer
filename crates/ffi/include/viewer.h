@@ -15,6 +15,16 @@
  *   viewer_*_free function.
  * - A handle is released exactly once by its viewer_*_free, which accepts NULL.
  *   Handles are not thread safe.
+ *
+ * Stream sessions (viewer_stream_start):
+ * - Callbacks run on a thread the library owns, one at a time and in order.
+ *   Keep them short; they must not call viewer_stream_stop or
+ *   viewer_stream_free on their own session.
+ * - viewer_stream_stop is synchronous: once it returns, the session's thread
+ *   has ended and none of its callbacks runs again. The last callback is the
+ *   stopped status.
+ * - Every pointer a callback receives, and what it points to, is valid only
+ *   until the callback returns. Copy what must be kept.
  */
 
 #ifndef VIEWER_H
@@ -58,12 +68,93 @@ enum ViewerStatus
   // The camera library or the host's secret store failed; the message from
   // `viewer_last_error` says why.
   VIEWER_STATUS_STORAGE = 4,
+  // The call was valid but the library could not carry it out, such as
+  // when the operating system refused to start a thread.
+  VIEWER_STATUS_FAILED = 5,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
 typedef enum ViewerStatus ViewerStatus;
 #else
 typedef int32_t ViewerStatus;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// The video codec of a stream.
+enum ViewerCodec
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // H.264 (AVC).
+  VIEWER_CODEC_H264 = 1,
+  // H.265 (HEVC).
+  VIEWER_CODEC_H265 = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ViewerCodec ViewerCodec;
+#else
+typedef int32_t ViewerCodec;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// Where a stream session is, as reported to the status callback.
+enum ViewerStreamState
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Opening the connection to the camera, for the first time or again after
+  // a failure. `attempt` is 0 for the first try.
+  VIEWER_STREAM_STATE_CONNECTING = 1,
+  // Connected and playing. Codec parameters and frames follow, starting at
+  // the first keyframe.
+  VIEWER_STREAM_STATE_STREAMING = 2,
+  // The connection failed or ended, and the session will connect again in
+  // `delay_ms`. `error_code` and `message` say why.
+  VIEWER_STREAM_STATE_RECONNECTING = 3,
+  // The session failed in a way that retrying cannot fix, such as rejected
+  // credentials, and has ended. `error_code` and `message` say why.
+  // `VIEWER_STREAM_STATE_STOPPED` follows.
+  VIEWER_STREAM_STATE_ERROR = 4,
+  // The session has ended: it was stopped, or it ended after the error
+  // state. This is the last event of a session, and it comes exactly once.
+  VIEWER_STREAM_STATE_STOPPED = 5,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ViewerStreamState ViewerStreamState;
+#else
+typedef int32_t ViewerStreamState;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// Why a stream session failed, or `VIEWER_STREAM_ERROR_CODE_NONE` for a status
+// that is not a failure.
+enum ViewerStreamErrorCode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Not a failure.
+  VIEWER_STREAM_ERROR_CODE_NONE = 0,
+  // The camera could not be reached, stopped answering, or ended the
+  // stream. Retrying may help.
+  VIEWER_STREAM_ERROR_CODE_NETWORK = 1,
+  // The camera rejected the credentials, or wants some and has none.
+  VIEWER_STREAM_ERROR_CODE_AUTHENTICATION = 2,
+  // The camera's stream is not one this library plays: not H.264 or H.265
+  // video, or encrypted RTSP.
+  VIEWER_STREAM_ERROR_CODE_UNSUPPORTED = 3,
+  // Any other failure, such as the camera refusing to describe the stream.
+  VIEWER_STREAM_ERROR_CODE_OTHER = 4,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ViewerStreamErrorCode ViewerStreamErrorCode;
+#else
+typedef int32_t ViewerStreamErrorCode;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -89,6 +180,13 @@ typedef struct ViewerLibrary ViewerLibrary;
 // Where a secret store callback delivers its answer. It is valid only until
 // the callback returns.
 typedef struct ViewerSecretReply ViewerSecretReply;
+
+// An opaque handle to a running stream session.
+//
+// Create it with `viewer_stream_start`, end it with `viewer_stream_stop` and
+// release it with `viewer_stream_free`. Like other handles it is not thread
+// safe: use it from one thread at a time.
+typedef struct ViewerStream ViewerStream;
 
 // One media profile of a camera.
 //
@@ -175,6 +273,110 @@ typedef struct {
   // Called once, when the library handle is freed, to release `user_data`.
   void (*destroy)(void *user_data);
 } ViewerSecretStore;
+
+// Which camera stream to play. The strings are only read during
+// `viewer_stream_start`.
+typedef struct {
+  // The camera's `rtsp://` URL, as a NUL-terminated UTF-8 string. Required.
+  // Credentials in the URL are used when `username` is NULL, and are never
+  // sent as part of a URL.
+  const char *url;
+  // The user name, or NULL for none.
+  const char *username;
+  // The password, or NULL for an empty one. Not allowed without a user
+  // name.
+  const char *password;
+} ViewerStreamConfig;
+
+// The parameters a decoder needs to read the stream, as raw NAL units
+// without start codes. Delivered before the first frame of each connection
+// and whenever the camera changes them. Every keyframe also carries them
+// in-band.
+//
+// All pointers are valid only during the callback.
+typedef struct {
+  ViewerCodec codec;
+  // The picture size in pixels after cropping, or 0 when it could not be
+  // read from the sequence parameter set.
+  uint32_t width;
+  uint32_t height;
+  // The video parameter set, which only H.265 has; NULL with length 0 for
+  // H.264.
+  const uint8_t *vps;
+  size_t vps_len;
+  // The sequence parameter set.
+  const uint8_t *sps;
+  size_t sps_len;
+  // The picture parameter set.
+  const uint8_t *pps;
+  size_t pps_len;
+} ViewerCodecParameters;
+
+// Receives the codec parameters of the stream. See `ViewerCodecParameters`.
+typedef void (*ViewerParametersCallback)(void *user_data, const ViewerCodecParameters *parameters);
+
+// One encoded picture.
+//
+// `data` is valid only during the callback.
+typedef struct {
+  // The picture's NAL units in Annex-B form: units separated by
+  // `00 00 00 01` start codes. A keyframe begins with its parameter sets.
+  const uint8_t *data;
+  size_t len;
+  // When to present the picture, in microseconds. The timeline starts at 0
+  // with the first frame of the session and keeps counting across
+  // reconnects: after one, it has moved on at least as far as the camera
+  // was away. Frames come in decoding order; a stream with B pictures has
+  // frames whose time is earlier than the previous one's.
+  int64_t pts_us;
+  // Whether a decoder can start from this picture: an IDR picture, or for
+  // H.265 any IRAP picture, or a picture with a recovery point SEI message
+  // (which may show artifacts until the refresh completes).
+  bool keyframe;
+  // Whether data may have been lost before this frame: a missing packet, a
+  // dropped picture or a new connection. A decoder that cannot conceal that
+  // waits for the next keyframe.
+  bool discontinuity;
+} ViewerFrame;
+
+// Receives each encoded picture. See `ViewerFrame`.
+typedef void (*ViewerFrameCallback)(void *user_data, const ViewerFrame *frame);
+
+// A change in the session's state.
+//
+// `message` is valid only during the callback.
+typedef struct {
+  ViewerStreamState state;
+  // How many times in a row the connection has failed since frames last
+  // flowed: 0 on the first try, 1 for the first retry, and so on. Set for
+  // the connecting, reconnecting and error states.
+  uint32_t attempt;
+  // For the reconnecting state, how long until the next try, from the library's
+  // reconnect policy (exponential, with jitter). 0 otherwise.
+  uint64_t delay_ms;
+  // For the reconnecting and error states, the failure's kind; none
+  // otherwise.
+  ViewerStreamErrorCode error_code;
+  // For the reconnecting and error states, a message fit to show the user, as a
+  // NUL-terminated UTF-8 string. It never contains credentials. NULL
+  // otherwise.
+  const char *message;
+} ViewerStreamStatus;
+
+// Receives state changes. See `ViewerStreamStatus`.
+typedef void (*ViewerStatusCallback)(void *user_data, const ViewerStreamStatus *status);
+
+// The functions to call, and the pointer to give each of them. Any callback
+// may be NULL to ignore that kind of event. The callbacks run on a thread
+// owned by the library, so they and `user_data` must be safe to use from
+// there. The struct is copied by `viewer_stream_start`.
+typedef struct {
+  // Passed to every callback as its first argument. Not interpreted.
+  void *user_data;
+  ViewerParametersCallback on_parameters;
+  ViewerFrameCallback on_frame;
+  ViewerStatusCallback on_status;
+} ViewerStreamCallbacks;
 
 #ifdef __cplusplus
 extern "C" {
@@ -359,6 +561,66 @@ ViewerStatus viewer_library_update(ViewerLibrary *library, const ViewerCamera *c
 //
 // `library` must be NULL or a live handle.
 ViewerStatus viewer_library_remove(ViewerLibrary *library, uint64_t id);
+
+// Starts playing a camera and reports its frames, codec parameters and
+// status changes to the callbacks. The session connects, and reconnects
+// after failures, on its own thread; the threading and memory rules are in the header comment at the top of
+// `viewer.h`.
+//
+// The first callback is a connecting status, which may run before this
+// function returns. On success `*out` owns the session and must be released
+// with `viewer_stream_free` (which stops it first if needed). On failure
+// `*out` is set to NULL (when `out` itself is not NULL) and no callback runs.
+//
+// Fails with `VIEWER_STATUS_INVALID_ARGUMENT` for a URL that is not an
+// `rtsp://` URL with a host, a password without a user name, or a string
+// that is not UTF-8, and with `VIEWER_STATUS_FAILED` when the library cannot
+// start the thread.
+//
+// # Safety
+//
+// `config` and `callbacks` must be NULL or point to valid structs, `config`'s
+// strings must be NULL or NUL-terminated, and `out` must be NULL or point to
+// memory valid for writing one pointer. The callbacks and `user_data` must
+// stay usable until `viewer_stream_stop` or `viewer_stream_free` returns.
+ViewerStatus viewer_stream_start(const ViewerStreamConfig *config,
+                                 const ViewerStreamCallbacks *callbacks,
+                                 ViewerStream **out);
+
+// Ends a session and waits for it. When this returns, the session's thread
+// has ended and no callback of it will run again; the last callback, run
+// before this returns, is the stopped status (unless the session had
+// already ended on its own, in which case it was delivered earlier).
+// Stopping a session that has stopped is not an error.
+//
+// This may take a moment: it waits for a running callback to return, and
+// for the camera to be told the session is over, for at most about half a
+// second. It does not wait for a host name lookup in progress. Do not call it
+// from a thread a callback is waiting on, such as a UI thread that a callback
+// dispatches to synchronously.
+//
+// Fails with `VIEWER_STATUS_INVALID_ARGUMENT`, changing nothing, when called
+// from a callback of the same session.
+//
+// # Safety
+//
+// `stream` must be NULL or a live handle from `viewer_stream_start`.
+ViewerStatus viewer_stream_stop(ViewerStream *stream);
+
+// Releases a handle from `viewer_stream_start`, stopping the session first
+// as `viewer_stream_stop` does if it is still running. NULL is accepted and
+// ignored.
+//
+// Do not call it from a callback of the same session. If it happens anyway,
+// the session is told to stop without waiting for it and says nothing more,
+// not even the stopped status; the app must keep `user_data` valid until its callback
+// returns.
+//
+// # Safety
+//
+// `stream` must be NULL or a handle from `viewer_stream_start` that has not
+// been freed, and it must not be used afterwards.
+void viewer_stream_free(ViewerStream *stream);
 
 #ifdef __cplusplus
 }  // extern "C"

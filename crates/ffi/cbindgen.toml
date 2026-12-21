@@ -17,6 +17,16 @@ header = """
  *   viewer_*_free function.
  * - A handle is released exactly once by its viewer_*_free, which accepts NULL.
  *   Handles are not thread safe.
+ *
+ * Stream sessions (viewer_stream_start):
+ * - Callbacks run on a thread the library owns, one at a time and in order.
+ *   Keep them short; they must not call viewer_stream_stop or
+ *   viewer_stream_free on their own session.
+ * - viewer_stream_stop is synchronous: once it returns, the session's thread
+ *   has ended and none of its callbacks runs again. The last callback is the
+ *   stopped status.
+ * - Every pointer a callback receives, and what it points to, is valid only
+ *   until the callback returns. Copy what must be kept.
  */"""
 include_guard = "VIEWER_H"
 cpp_compat = true
