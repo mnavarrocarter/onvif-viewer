@@ -123,7 +123,7 @@ pub(crate) struct Library {
     pub(crate) unfullscreen_pending: Cell<bool>,
     pub(crate) shutting_down: Cell<bool>,
     pub(crate) next_id: Cell<Option<u64>>,
-    pub(crate) load_status: gtk::Label,
+    pub(crate) load_status: adw::StatusPage,
     pub(crate) load_retry: gtk::Button,
     pub(crate) empty_add: gtk::Button,
 }
@@ -401,6 +401,10 @@ impl Library {
         video.set_hexpand(true);
         video.set_vexpand(true);
         let card = gtk::Overlay::new();
+        // A card with rounded corners; the overflow clip rounds the video too.
+        card.add_css_class("card");
+        card.add_css_class("grid-tile");
+        card.set_overflow(gtk::Overflow::Hidden);
         card.set_child(Some(&video));
         let title = gtk::Label::new(Some(&source.name));
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -408,23 +412,29 @@ impl Library {
         title.set_valign(gtk::Align::Start);
         title.set_margin_top(8);
         title.set_margin_start(8);
+        // Leave the top-right corner to the zoom badge, and let the wheel and
+        // drag over the name reach the zoomed picture.
+        title.set_margin_end(72);
+        title.set_can_target(false);
         title.add_css_class("grid-video-label");
         card.add_overlay(&title);
 
-        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        // The card clips its children, so the whole row must fit the smallest
+        // tile (320 px): seven OSD buttons plus a short volume slider.
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         controls.add_css_class("grid-controls");
         controls.set_halign(gtk::Align::Fill);
         controls.set_valign(gtk::Align::End);
-        controls.set_margin_start(8);
-        controls.set_margin_end(8);
-        controls.set_margin_bottom(8);
+        controls.set_margin_start(6);
+        controls.set_margin_end(6);
+        controls.set_margin_bottom(6);
         let configure = gtk::Button::from_icon_name("emblem-system-symbolic");
         configure.set_tooltip_text(Some("Camera Settings"));
-        configure.add_css_class("flat");
+        configure.add_css_class("osd");
         configure.add_css_class("circular");
         controls.append(&configure);
         let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
-        play.add_css_class("flat");
+        play.add_css_class("osd");
         play.add_css_class("circular");
         controls.append(&play);
         controls.append(&ptz_button);
@@ -432,13 +442,13 @@ impl Library {
         mute.set_icon_name("audio-volume-muted-symbolic");
         mute.set_tooltip_text(Some("Unmute"));
         mute.set_active(true);
-        mute.add_css_class("flat");
+        mute.add_css_class("osd");
         mute.add_css_class("circular");
         controls.append(&mute);
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
         volume.set_value(1.0);
         volume.set_draw_value(false);
-        volume.set_size_request(70, -1);
+        volume.set_size_request(40, -1);
         volume.set_hexpand(true);
         volume.set_tooltip_text(Some("Volume"));
         controls.append(&volume);
@@ -476,7 +486,7 @@ impl Library {
             .popover(&popover)
             .tooltip_text("Camera Window Profile")
             .build();
-        profiles.add_css_class("flat");
+        profiles.add_css_class("osd");
         profiles.add_css_class("circular");
         controls.append(&profiles);
         card.add_overlay(&controls);
@@ -924,7 +934,10 @@ impl Library {
             button.set_visible(false);
         }
         self.load_retry.set_sensitive(false);
-        self.load_status.set_text("Loading camera library…");
+        self.load_status
+            .set_icon_name(Some("content-loading-symbolic"));
+        self.load_status.set_title("Loading camera library…");
+        self.load_status.set_description(None);
         let library = Rc::clone(self);
         self.store.load(move |result| match result {
             Ok(sources) => {
@@ -932,7 +945,15 @@ impl Library {
                 done(Ok(()));
             }
             Err(error) => {
-                library.load_status.set_text(&error);
+                library
+                    .load_status
+                    .set_icon_name(Some("dialog-error-symbolic"));
+                library
+                    .load_status
+                    .set_title("Could not load the camera library");
+                library
+                    .load_status
+                    .set_description(Some(&glib::markup_escape_text(&error)));
                 library.load_retry.set_sensitive(true);
                 done(Err(error));
             }

@@ -64,12 +64,12 @@ impl Capture {
     ) -> Rc<Self> {
         let snapshot_button = gtk::Button::from_icon_name("camera-photo-symbolic");
         snapshot_button.set_tooltip_text(Some("Take Snapshot"));
-        snapshot_button.add_css_class("flat");
+        snapshot_button.add_css_class("osd");
         snapshot_button.add_css_class("circular");
         snapshot_button.set_sensitive(false);
         let record_button = gtk::Button::from_icon_name("media-record-symbolic");
         record_button.set_tooltip_text(Some("Start Recording"));
-        record_button.add_css_class("flat");
+        record_button.add_css_class("osd");
         record_button.add_css_class("circular");
         record_button.set_sensitive(false);
         let capture = Rc::new(Self {

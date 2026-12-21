@@ -437,7 +437,7 @@ fn build(
     let mute = gtk::ToggleButton::new();
     mute.set_icon_name("audio-volume-high-symbolic");
     mute.set_tooltip_text(Some("Mute"));
-    mute.add_css_class("flat");
+    mute.add_css_class("osd");
     mute.add_css_class("circular");
     toolbar.append(&mute);
     let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
@@ -459,7 +459,7 @@ fn build(
         .popover(&profile_popover)
         .tooltip_text("Select Profile")
         .build();
-    profiles.add_css_class("flat");
+    profiles.add_css_class("osd");
     profiles.add_css_class("circular");
     toolbar.append(&profiles);
     overlay.add_overlay(&toolbar);

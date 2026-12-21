@@ -14,7 +14,7 @@ use crate::settings;
 use viewer_core::storage::Source;
 
 struct AddState {
-    window: adw::Window,
+    dialog: adw::Dialog,
     name: adw::EntryRow,
     address: adw::EntryRow,
     username: adw::EntryRow,
@@ -81,16 +81,13 @@ pub(crate) fn add_camera(library: &Rc<Library>) {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&body));
-    let window = adw::Window::builder()
+    let dialog = adw::Dialog::builder()
         .title("Add Camera")
-        .transient_for(&parent)
-        .destroy_with_parent(true)
-        .modal(true)
-        .default_width(440)
-        .content(&toolbar)
+        .content_width(440)
+        .child(&toolbar)
         .build();
     let ui = Rc::new(AddState {
-        window,
+        dialog,
         name,
         address,
         username,
@@ -103,7 +100,7 @@ pub(crate) fn add_camera(library: &Rc<Library>) {
         closed: Cell::new(false),
     });
     let weak = Rc::downgrade(&ui);
-    ui.window.connect_destroy(move |_| {
+    ui.dialog.connect_closed(move |_| {
         if let Some(ui) = weak.upgrade() {
             ui.closed.set(true);
             if let Some(cancel) = ui.cancel.borrow_mut().take() {
@@ -214,16 +211,18 @@ pub(crate) fn add_camera(library: &Rc<Library>) {
                     return;
                 }
                 match outcome {
-                    Ok(()) => ui.window.close(),
+                    Ok(()) => {
+                        ui.dialog.force_close();
+                    }
                     Err(error) => ui.show_error(&error),
                 }
             });
         });
     });
-    // The window owns the dialog until it is destroyed.
+    // The dialog owns its state until it is closed.
     let keep_alive = RefCell::new(Some(Rc::clone(&ui)));
-    ui.window.connect_destroy(move |_| {
+    ui.dialog.connect_closed(move |_| {
         keep_alive.take();
     });
-    ui.window.present();
+    ui.dialog.present(Some(&parent));
 }
