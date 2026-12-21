@@ -81,8 +81,11 @@ impl Build {
     /// The system libraries the static library needs at link time (SQLite on
     /// Linux, frameworks on macOS), as the Rust compiler reports them.
     fn native_static_libs(&self) -> Vec<String> {
+        // No colour: CI sets `CARGO_TERM_COLOR=always`, and the escape code
+        // after the last flag would become part of it.
         let output = self
             .cargo("rustc")
+            .args(["--color", "never"])
             .args(["--lib", "--", "--print=native-static-libs"])
             .output()
             .unwrap();
