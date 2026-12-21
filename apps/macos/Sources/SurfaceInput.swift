@@ -100,6 +100,13 @@ final class SurfaceInput: ObservableObject {
 
     func toggle() { setOn(!isOn) }
 
+    /// Turns the toggle on without the link check, so tests can reach "on".
+    func setOnForTesting() {
+        guard !isOn else { return }
+        isOn = true
+        onTurnedOn?()
+    }
+
     /// Ends the surface: the toggle off, the connection closed, the zoom dropped.
     func shutdown() {
         setOn(false)

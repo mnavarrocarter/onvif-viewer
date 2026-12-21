@@ -117,10 +117,10 @@ final class TileModel: ObservableObject, Identifiable {
 
     /// The last view of this camera closed: resume if it was playing. While the grid is
     /// not on screen it resumes as hidden and reconnects only when the grid is shown.
-    func uncover() {
+    func uncover(resume allowed: Bool = true) {
         guard isCovered else { return }
         isCovered = false
-        let resume = wasPlaying
+        let resume = wasPlaying && allowed
         wasPlaying = false
         if resume {
             if isHidden { player.holdOutOfView() } else { player.play() }

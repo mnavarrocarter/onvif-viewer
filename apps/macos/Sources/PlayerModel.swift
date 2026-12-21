@@ -4,7 +4,13 @@ import SwiftUI
 /// Plays one camera: owns the stream session and the renderer, and turns the
 /// session's events into a `PlaybackState`.
 @MainActor
-final class PlayerModel: ObservableObject {
+final class PlayerModel: ObservableObject, CameraViewing {
+    /// Identifies this player as a view of its camera when it is the expanded view's.
+    let viewID = UUID()
+    var viewCameraID: UInt64 { camera.id }
+    var viewState: PlaybackState { state }
+    var viewIsRecording: Bool { capture.isRecordingMarked }
+
     @Published private(set) var state = PlaybackState.stopped {
         // Snapshots and recordings follow the stream: a snapshot in progress is
         // cancelled when it stops being live.

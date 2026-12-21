@@ -44,6 +44,10 @@ final class SurfaceCapture: ObservableObject {
 
     var isRecordingMarked: Bool { recording.showsMarker }
 
+    /// Puts the recording axis in `phase` without a recorder, so tests can reach the
+    /// states the leave confirmation depends on.
+    func forceRecordingPhaseForTesting(_ phase: RecordingPhase) { recording = phase }
+
     // MARK: Stream state
 
     /// The surface's stream became live or stopped being live. A snapshot in progress

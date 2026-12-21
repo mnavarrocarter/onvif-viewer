@@ -10,10 +10,16 @@ struct TileView: View {
     let width: CGFloat
     let height: CGFloat
     let expand: () -> Void
+    let chooseProfile: (String) -> Void
+    let openInWindow: () -> Void
     @FocusState private var focus: SurfaceFocus?
     @State private var controlsHeight: CGFloat = 0
+    @State private var profileOpen = false
 
-    init(tile: TileModel, width: CGFloat, height: CGFloat, expand: @escaping () -> Void) {
+    init(
+        tile: TileModel, width: CGFloat, height: CGFloat, expand: @escaping () -> Void,
+        chooseProfile: @escaping (String) -> Void, openInWindow: @escaping () -> Void
+    ) {
         self.tile = tile
         self.player = tile.player
         self.input = tile.input
@@ -21,6 +27,8 @@ struct TileView: View {
         self.width = width
         self.height = height
         self.expand = expand
+        self.chooseProfile = chooseProfile
+        self.openInWindow = openInWindow
     }
 
     var body: some View {
@@ -61,6 +69,11 @@ struct TileView: View {
             Spacer()
             PtzToggleButton(input: input) { focus = .video }
             CaptureControls(capture: capture)
+            ProfileMenuButton(
+                profiles: tile.camera.profiles, current: tile.camera.selectedProfile, tooltip: "Camera View Profile",
+                heading: "Camera View Profile",
+                explanation: "Opening the camera shows this profile. Grid tiles always play the lowest resolution.",
+                openInWindow: openInWindow, select: chooseProfile, isOpen: $profileOpen)
             Button(action: expand) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                 .help("Expand")
                 .accessibilityLabel("Expand")
@@ -137,7 +150,9 @@ struct GridView: View {
                                 TileView(
                                     tile: tile, width: layout.tileWidth,
                                     height: GridLayout.tileHeight(width: layout.tileWidth, ratio: tile.camera.tileRatio),
-                                    expand: { grid.expand(tile.id) })
+                                    expand: { grid.expand(tile.id) },
+                                    chooseProfile: { grid.chooseProfile(camera: tile.id, token: $0) },
+                                    openInWindow: { grid.openFeedWindow(tile.id) })
                                     .padding(GridLayout.tilePadding / 2)
                                     .onGeometryChange(for: Bool.self) {
                                         TileVisibility.isVisible(frame: $0.frame(in: .named(Self.space)), in: viewport)
