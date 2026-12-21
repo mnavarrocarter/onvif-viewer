@@ -26,9 +26,9 @@ use viewer_core::storage::{PersistentStore, Source, SourceStore};
 
 use crate::{Failure, ViewerStatus, guard};
 
-type Fail = Failure<String>;
+pub(crate) type Fail = Failure<String>;
 
-fn fail(status: ViewerStatus, message: impl Into<String>) -> Fail {
+pub(crate) fn fail(status: ViewerStatus, message: impl Into<String>) -> Fail {
     Failure(status, message.into())
 }
 
@@ -37,7 +37,7 @@ fn storage(error: impl std::fmt::Display) -> Fail {
 }
 
 /// Copies `text` into a C string, keeping what precedes an interior NUL.
-fn c_string(text: &str) -> CString {
+pub(crate) fn c_string(text: &str) -> CString {
     let text = text.split('\0').next().unwrap_or_default();
     CString::new(text).unwrap_or_default()
 }
@@ -48,7 +48,7 @@ fn c_string(text: &str) -> CString {
 ///
 /// A non-null `ptr` must point to a NUL-terminated string that stays valid
 /// for `'a`.
-unsafe fn required<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, Fail> {
+pub(crate) unsafe fn required<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, Fail> {
     if ptr.is_null() {
         return Err(fail(ViewerStatus::NullPointer, format!("{name} is NULL")));
     }
@@ -66,7 +66,7 @@ unsafe fn required<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, Fail> 
 /// # Safety
 ///
 /// As for [`required`].
-unsafe fn optional<'a>(ptr: *const c_char, name: &str) -> Result<Option<&'a str>, Fail> {
+pub(crate) unsafe fn optional<'a>(ptr: *const c_char, name: &str) -> Result<Option<&'a str>, Fail> {
     if ptr.is_null() {
         return Ok(None);
     }
@@ -406,7 +406,7 @@ const MAX_PROFILES: usize = 1024;
 /// # Safety
 ///
 /// `camera` must be valid as documented on `ViewerCamera`.
-unsafe fn import(camera: &ViewerCamera) -> Result<Source, Fail> {
+pub(crate) unsafe fn import(camera: &ViewerCamera) -> Result<Source, Fail> {
     // SAFETY: the caller guarantees the strings are valid.
     unsafe {
         let profiles = if camera.profile_count == 0 {

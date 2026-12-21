@@ -33,6 +33,8 @@
 //!   caller's `free`.
 //! * **Camera library.** The `library` module holds the camera library and the
 //!   credential hand-off to the host's secret store.
+//! * **PTZ.** The `ptz` module controls a camera's pan and tilt and reports
+//!   asynchronous results through a callback table.
 //! * **Handles.** Opaque pointers are created by a `viewer_*_new` function
 //!   and released exactly once by the matching `viewer_*_free`, which accepts
 //!   NULL. A handle is not thread safe: use it from one thread at a time.
@@ -48,6 +50,8 @@ mod library;
 pub use library::*;
 mod frames;
 pub use frames::*;
+mod ptz;
+pub use ptz::*;
 
 /// The version of this C ABI. See crates/ffi/README.md for when it changes.
 pub const VIEWER_ABI_VERSION: u32 = 1;

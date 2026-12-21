@@ -57,7 +57,7 @@ P/Invoke against the shared library with the same signatures.
   must treat an unknown status as a failure). The structs a caller fills in or
   reads field by field (`ViewerCamera`, `ViewerProfile`, `ViewerSecretStore`, `ViewerStreamConfig`,
   `ViewerStreamCallbacks`, `ViewerCodecParameters`, `ViewerFrame`,
-  `ViewerStreamStatus`; flags in them are one
+  `ViewerStreamStatus`, `ViewerPtzCallbacks`; flags in them are one
   byte, so a C# caller marshals them as `byte`/`U1`)
   have a fixed layout: adding, removing or reordering a field changes it, so
   that bumps the version. `viewer_version()` is the package version, for display.
@@ -197,10 +197,56 @@ Rules for stream sessions:
   only until the callback returns; copy what you keep. The strings you pass
   to `viewer_stream_start` are copied.
 
+## PTZ
+
+`viewer_ptz_new(camera, profile_token, &callbacks, &ptz)` controls pan and tilt
+of one camera profile, using the camera's `id`, `address`, `username` and
+`password` (typically a `ViewerCamera` borrowed from a list; filled in as for
+`viewer_library_add`, so every string is non-NULL). It runs the same
+worker as the GTK app: it connects at once, checks the profile, renews a
+movement before the camera's timeout, reconnects with a growing delay when the
+camera stops answering, and asks the camera to stop when the handle is freed. To
+control another camera or profile, free the handle and create a new one.
+
+```c
+ViewerPtzCallbacks callbacks = {my_ui, on_ptz_event, NULL};
+ViewerPtz *ptz = NULL;
+viewer_ptz_new(camera, NULL /* camera->selected_profile */, &callbacks, &ptz);
+viewer_ptz_move(ptz, 0.5f, 0.0f);   /* pan right at half speed */
+viewer_ptz_stop(ptz);
+viewer_ptz_free(ptz);
+```
+
+- **Movement.** `viewer_ptz_move` takes pan and tilt speeds from -1 to 1 and
+  keeps the camera moving until `viewer_ptz_stop`, a new direction or free.
+  `viewer_ptz_set_arrow` applies the GTK app's arrow key rules (half speed,
+  opposite arrows cancel). Both return at once. The core does not support zoom
+  or presets, so neither is exposed.
+- **Results.** `on_event(user_data, kind, message)` reports
+  `VIEWER_PTZ_EVENT_PAN_TILT_SUPPORTED` or `_UNSUPPORTED` (also readable at any
+  time with `viewer_ptz_support`), `_ERROR` (pan and tilt stay off for this
+  handle), `_RECONNECTING` and `_BUSY`. `message` is NULL or valid only during
+  the call. Treat an unknown `kind` as ignorable.
+- **Threads.** The handle owns one thread with its own single-threaded
+  runtime, so the host needs no runtime. `on_event` runs on that thread, not the
+  caller's: a UI must hand the event to its own thread. No event follows
+  `viewer_ptz_free`, which waits for the thread (up to three seconds when the
+  camera is moving and slow to acknowledge the stop) and then calls
+  `destroy`; events can still arrive while it waits, and one can arrive before
+  `viewer_ptz_new` returns, so `user_data` must be usable from the start.
+  `on_event` must not call any function on the handle, and must not wait for the
+  thread that frees it (a `DispatchQueue.main.sync` from the callback would
+  deadlock a free on the main thread).
+- **Several viewers.** The camera ID takes part in `viewer_core::ptz_lease`,
+  which every viewer in the process shares (the LAN web viewer included), so use
+  the library's ID. While another viewer moves the camera, a held movement
+  waits and `_BUSY` is reported once; it starts when the other viewer stops or
+  its movement times out. Another process is not arbitrated.
+
 ## Changing the C API
 
 Edit the `extern "C"` items in `src/lib.rs` and the modules it declares
-(`src/library.rs`, `src/frames.rs`), then regenerate the header:
+(`src/library.rs`, `src/frames.rs`, `src/ptz.rs`), then regenerate the header:
 
 ```sh
 crates/ffi/scripts/header.sh update
@@ -225,4 +271,6 @@ which uses cbindgen as a library, so there is nothing extra to install. Bump
   replays the capture fixtures of the `stream` crate) through the stream
   functions: status and parameter events, frame order and timeline,
   reconnecting, credentials, and that no callback runs after stop returns.
+- `tests/ptz.rs` drives the PTZ control through the exported functions against
+  a fake ONVIF camera on a local socket.
 - `tests/header.rs` is the header drift check.
