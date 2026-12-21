@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The Add Camera dialog. It saves the camera to the library; its password
-/// goes to the Keychain through the core. Unlike the GTK dialog it does not
-/// connect to the camera first, because the C ABI has no ONVIF probe yet, so
-/// the saved camera has no model, serial or profiles.
+/// The Add Camera dialog. It asks the camera over ONVIF (`viewer_camera_probe`)
+/// for its model, serial and profiles, then saves the camera with them; its
+/// password goes to the Keychain through the core. A camera that does not
+/// answer is not saved.
 struct AddCameraSheet: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.dismiss) private var dismiss
@@ -11,6 +11,8 @@ struct AddCameraSheet: View {
     @State private var form = AddCameraForm()
     @State private var error: String?
     @State private var saving = false
+    @State private var connecting = false
+    @State private var task: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -35,9 +37,13 @@ struct AddCameraSheet: View {
                         .accessibilityIdentifier("add-camera-status")
                 }
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(saving)
+                Button("Cancel", role: .cancel) {
+                    // Leaving while the camera is being asked cancels the request.
+                    task?.cancel()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(saving && !connecting)
                 Button("Add", action: save)
                     .keyboardShortcut(.defaultAction)
                     .disabled(saving)
@@ -48,7 +54,7 @@ struct AddCameraSheet: View {
     }
 
     private var status: String? {
-        saving ? "Saving camera library…" : error
+        connecting ? "Connecting to camera…" : saving ? "Saving camera library…" : error
     }
 
     private func save() {
@@ -58,12 +64,19 @@ struct AddCameraSheet: View {
         }
         error = nil
         saving = true
-        Task {
+        connecting = true
+        task = Task {
             do {
-                try await model.add(form.camera)
+                var camera = form.camera
+                camera.probed = try await StreamResolver.probe(
+                    address: camera.address.trimmingCharacters(in: .whitespacesAndNewlines),
+                    username: camera.username, password: camera.password)
+                connecting = false
+                try await model.add(camera)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
+                connecting = false
                 saving = false
             }
         }

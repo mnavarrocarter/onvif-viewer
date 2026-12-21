@@ -51,17 +51,39 @@ Keychain (generic passwords, service `com.mnavarrocarter.onvif-viewer`, one
 account per camera). To try the app without touching your own library, set
 `ONVIF_VIEWER_LIBRARY_DIR` and `ONVIF_VIEWER_KEYCHAIN_SERVICE` when launching it.
 
-The Add Camera sheet saves a camera without contacting it, because the C ABI has
-no ONVIF probe yet: the saved camera has no model, serial or profiles.
+The Add Camera sheet asks the camera over ONVIF first (`viewer_camera_probe`) and
+saves it with the model, serial and profiles it reported; a camera that does not
+answer is not saved. The library keeps each password from its last listing in memory, so
+starting a stream does not read the Keychain again.
 
 Debug builds are ad-hoc signed and the signature changes with every build, so
 macOS may ask for your login password the first time a new build reads a
 Keychain item that an earlier build created.
 
+## The grid, the sidebar and the expanded view
+
+The window follows `docs/ui-spec/window-and-navigation.md` and `tiles-and-states.md`:
+Loading, Empty, Grid and Expanded pages; a sidebar with All Cameras and one row per
+camera (status dot, tooltip with the full name); `⌃⌘S` or `F9` toggles it, and the
+choice is remembered per user (`UserDefaults`, key `sidebarExpanded`). The sidebar is
+custom, not `NavigationSplitView`, because the spec wants a fixed 240 width, no icon
+rail, and, below 640 points, an overlay over a content area that keeps the full window
+width (`Esc` or a click outside collapses it). `SidebarModel.swift` holds those rules,
+`GridLayout.swift` the tile layout, `GridModel.swift` the pages and the stream rules
+between tiles and the expanded view, `TileModel.swift` one tile.
+
+Tiles play the camera's lowest-resolution profile and start stopped. A playing tile
+that is out of view (scrolled away, grid covered by the expanded view, window minimized
+or hidden) for 10 seconds closes its stream and shows `Paused while out of view`; it
+reconnects when seen again. The expanded view plays the camera's selected profile and
+connects when it opens; while a view of a camera is open its tile is stopped.
+
+Open a camera by clicking its tile (or press Return/Space on it),
+its Expand button, or its sidebar row.
+
 ## Playing a camera
 
-Double-click a camera in the list (or choose Open) to see its live video; the Cameras
-button goes back. Opening asks the camera for its RTSP address over ONVIF
+Opening a camera asks it for its RTSP address over ONVIF
 (`viewer_stream_uri_resolve`; a camera saved without a profile is probed first and its
 first profile used, nothing is saved), then starts the core's stream session
 (`viewer_stream_start`). The core delivers encoded H.264/H.265 pictures to callbacks on
@@ -78,7 +100,8 @@ its own thread. The app does the rest:
   the GPU composites the decoder's surface, with no CPU copy and no shader code.
   Letterboxed, never stretched.
 - `PlaybackState.swift` is the stream state of the UI spec (connecting, live,
-  reconnecting, error, stopped) with its status texts; the core does the reconnecting.
+  reconnecting, error, stopped, paused out of view) with its status texts; the core does
+  the reconnecting.
 
 Stopping is safe against the C callbacks: the session's `user_data` is released only after
 `viewer_stream_stop` returned, and pictures of a stopped session are cut off at once.

@@ -7,6 +7,8 @@ import SwiftUI
 final class PlayerModel: ObservableObject {
     @Published private(set) var state = PlaybackState.stopped
     let camera: Camera
+    /// Called on the main actor after every change of `state`.
+    var onStateChange: ((PlaybackState) -> Void)?
     let renderer = VideoRenderer()
 
     private let makeConfig: () async throws -> StreamSession.Config
@@ -47,6 +49,7 @@ final class PlayerModel: ObservableObject {
             } catch {
                 guard generation == self.generation else { return }
                 state = .error(error.localizedDescription)
+                onStateChange?(state)
             }
         }
     }
@@ -72,6 +75,29 @@ final class PlayerModel: ObservableObject {
         transition(.stop)
     }
 
+    /// Closes the stream of a playing tile that stayed out of view. The user's
+    /// wish to play stays (the button shows Stop); `resumeFromPause` reconnects.
+    func pauseOutOfView() {
+        guard state.wantsPlayback, state != .pausedOutOfView else { return }
+        generation += 1
+        playTask?.cancel()
+        playTask = nil
+        closeSession()
+        transition(.pauseOutOfView)
+    }
+
+    /// Reconnects a tile that was paused out of view.
+    func resumeFromPause() {
+        if state == .pausedOutOfView { play() }
+    }
+
+    /// A tile whose view closed while the grid is not on screen: it wants to play
+    /// but connects only when it is seen again.
+    func holdOutOfView() {
+        guard state == .stopped else { return }
+        transition(.holdOutOfView)
+    }
+
     private func apply(_ event: PlaybackState.Event, generation: Int) {
         guard generation == self.generation else { return }
         transition(event)
@@ -81,7 +107,10 @@ final class PlayerModel: ObservableObject {
     private func transition(_ event: PlaybackState.Event) {
         let previous = state
         let next = previous.reduced(by: event)
-        if next != previous { state = next }
+        if next != previous {
+            state = next
+            onStateChange?(next)
+        }
         // Every state but live drops the picture.
         if previous == .live && next != .live { renderer.clear() }
     }

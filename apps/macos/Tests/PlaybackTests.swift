@@ -398,6 +398,27 @@ final class StreamResolverTests: XCTestCase {
     }
 }
 
+/// A camera that does not answer is reported, not saved by the add sheet.
+final class ProbeFailureTests: XCTestCase {
+    func testProbeOfAClosedPortFails() async {
+        do {
+            _ = try await StreamResolver.probe(address: "127.0.0.1:1", username: "", password: "")
+            XCTFail("a closed port has no camera")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+    }
+
+    func testProbeCancelledBeforeItStartsDoesNotContactTheCamera() async {
+        let task = Task { try await StreamResolver.probe(address: "127.0.0.1:1", username: "", password: "") }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("cancelled")
+        } catch {}
+    }
+}
+
 /// The ONVIF calls against a camera that answers. Skipped unless
 /// `ONVIF_VIEWER_TEST_ONVIF_ADDRESS` names one (host:port).
 final class StreamResolverCameraTests: XCTestCase {
@@ -407,6 +428,9 @@ final class StreamResolverCameraTests: XCTestCase {
         let unprofiled = Camera(
             id: 1, name: "C", address: address, username: "admin", model: "", serial: "", selectedProfile: nil,
             profiles: [], needsCredentials: false, invalidAddress: false)
+        let probed = try await StreamResolver.probe(address: address, username: "admin", password: "pw")
+        XCTAssertFalse(probed.profiles.isEmpty)
+        XCTAssertNotNil(probed.selectedProfile)
         let url = try await StreamResolver.streamURL(for: unprofiled, password: "pw")
         XCTAssertTrue(url.hasSuffix("/main"), "the first profile is used: \(url)")
         var sub = unprofiled

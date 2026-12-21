@@ -48,6 +48,35 @@ final class CameraLibraryTests: XCTestCase {
         XCTAssertEqual(try library.list().first?.name, "Camera")
     }
 
+    func testProbedModelSerialAndProfilesAreSaved() throws {
+        let library = try CameraLibrary(directory: directory, secrets: secrets)
+        let profiles = [
+            CameraProfile(token: "main", name: "Main Stream", width: 1920, height: 1080, codec: "H264", audioCodec: "AAC"),
+            CameraProfile(token: "sub", name: "Sub Stream", width: 640, height: 360, codec: "H265"),
+        ]
+        try library.add(NewCamera(
+            name: "Porch", address: "camera.local", username: "", password: "",
+            probed: ProbedCamera(model: "C100", serial: "SN1", selectedProfile: "main", profiles: profiles)))
+        let camera = try XCTUnwrap(try library.list().first)
+        XCTAssertEqual(camera.model, "C100")
+        XCTAssertEqual(camera.serial, "SN1")
+        XCTAssertEqual(camera.selectedProfile, "main")
+        XCTAssertEqual(camera.profiles, profiles)
+        XCTAssertEqual(camera.subtitle, "C100 • Main Stream")
+        XCTAssertEqual(camera.lowestResolutionProfile?.token, "sub")
+    }
+
+    func testPasswordComesFromTheLastListNotAFreshKeychainRead() throws {
+        let library = try CameraLibrary(directory: directory, secrets: secrets)
+        let id = try library.add(NewCamera(name: "Door", address: "camera.local", username: "admin", password: "pw-cached"))
+        _ = try library.list()
+        // Without the cache this would list again and find the camera's password missing.
+        for key in try keychainAccounts() { try secrets.delete(key) }
+        XCTAssertEqual(try library.password(forCameraID: id), "pw-cached")
+        try library.remove(id: id)
+        XCTAssertThrowsError(try library.password(forCameraID: id))
+    }
+
     func testPasswordIsInTheKeychainAndNotOnDisk() throws {
         let password = "pw-\(UUID().uuidString)"
         let library = try CameraLibrary(directory: directory, secrets: secrets)
@@ -81,7 +110,7 @@ final class CameraLibraryTests: XCTestCase {
         let cameras = try library.list()
         XCTAssertEqual(cameras.map(\.id), [id])
         XCTAssertTrue(cameras[0].needsCredentials)
-        XCTAssertEqual(CameraRow.title(for: cameras[0]), "Gate — Password needed")
+        XCTAssertEqual(CameraTitle.title(for: cameras[0]), "Gate — Password needed")
     }
 
     func testCoreErrorsCarryTheMessage() throws {
