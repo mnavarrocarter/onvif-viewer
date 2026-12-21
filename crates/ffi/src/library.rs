@@ -452,7 +452,8 @@ pub(crate) unsafe fn import(camera: &ViewerCamera) -> Result<Source, Fail> {
     }
 }
 
-/// The cameras `viewer_library_list` read, in ascending ID order.
+/// The cameras `viewer_library_list` read, in ascending ID order, or the one
+/// camera a `viewer_camera_probe` found.
 ///
 /// Release it with `viewer_camera_list_free`. It holds passwords, so free it
 /// as soon as it is not needed. The library does not overwrite the memory when
@@ -461,6 +462,17 @@ pub struct ViewerCameraList {
     cameras: Vec<ViewerCamera>,
     /// Owns what `cameras` points into.
     _memory: Vec<CameraMemory>,
+}
+
+impl ViewerCameraList {
+    /// A list of one camera, such as the result of a probe.
+    pub(crate) fn single(source: &Source) -> Self {
+        let (camera, memory) = export(source);
+        Self {
+            cameras: vec![camera],
+            _memory: vec![memory],
+        }
+    }
 }
 
 /// Returns how many cameras the list holds; 0 for NULL.
@@ -493,12 +505,12 @@ pub unsafe extern "C" fn viewer_camera_list_get(
         .map_or(std::ptr::null(), std::ptr::from_ref)
 }
 
-/// Releases a list from `viewer_library_list` and every camera borrowed from
+/// Releases a list from `viewer_library_list` or a probe result and every camera borrowed from
 /// it. NULL is accepted and ignored.
 ///
 /// # Safety
 ///
-/// `list` must be NULL or a list that has not been freed, and neither it nor
+/// `list` must be NULL or a list from this library that has not been freed, and neither it nor
 /// anything borrowed from it may be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn viewer_camera_list_free(list: *mut ViewerCameraList) {
