@@ -1,6 +1,7 @@
 //! HTTP and signaling run off the UI thread. Camera data is copied at refresh.
 use crate::{
     config::Config,
+    media,
     ptz::PtzLeases,
     security::{self, Login},
 };
@@ -50,15 +51,15 @@ struct Viewer {
 struct Session {
     viewer: Viewer,
     last_seen: Instant,
-    _stream: web_media::Stream,
-    _peer: web_media::Peer,
+    _stream: media::Stream,
+    _peer: media::Peer,
     _permit: OwnedSemaphorePermit,
 }
 struct App {
     config: Config,
     sources: Sources,
     extra_hosts: Vec<String>,
-    media: Arc<web_media::MediaManager>,
+    media: Arc<media::MediaManager>,
     capacity: Arc<Semaphore>,
     versions: std::sync::Mutex<HashMap<u64, (Source, uuid::Uuid)>>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -178,7 +179,7 @@ fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server
     listener
         .set_nonblocking(true)
         .map_err(|_| "Cannot configure LAN listener".to_owned())?;
-    let media = web_media::MediaManager::new(4, 4).map_err(|e| e.to_string())?;
+    let media = media::MediaManager::new(4, 4).map_err(|e| e.to_string())?;
     let app = Arc::new(App {
         config,
         sources,
@@ -643,14 +644,14 @@ async fn open_session(State(app): State<Arc<App>>, Json(body): Json<Open>) -> Re
     let result = tokio::task::spawn_blocking(move || {
         let stream = manager.open(
             &key,
-            web_media::Request {
+            media::Request {
                 uri,
                 username: source.username,
                 password: source.password,
             },
         )?;
         let (peer, answer) = stream.add_peer(&body.offer)?;
-        Ok::<_, web_media::Error>((stream, peer, answer, permit))
+        Ok::<_, media::Error>((stream, peer, answer, permit))
     })
     .await;
     let (stream, peer, answer, permit) = match result {
