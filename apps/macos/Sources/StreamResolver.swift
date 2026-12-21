@@ -122,6 +122,7 @@ enum StreamResolver {
         private var finished: Result<T, Error>?
         private var request: OpaquePointer?
         private var retained = false
+        private var released = false
 
         /// The `user_data` for the core: a reference the core's `destroy` drops.
         func retain() -> UnsafeMutableRawPointer {
@@ -166,6 +167,13 @@ enum StreamResolver {
 
         func attach(_ request: OpaquePointer?) {
             lock.lock()
+            // `on_done` can run before this, and the awaiting side may already have
+            // released: then nobody else will free the handle. (Not in a callback.)
+            if released {
+                lock.unlock()
+                viewer_request_free(request)
+                return
+            }
             self.request = request
             lock.unlock()
         }
@@ -176,6 +184,7 @@ enum StreamResolver {
             lock.lock()
             let request = self.request
             self.request = nil
+            released = true
             lock.unlock()
             viewer_request_free(request)
         }

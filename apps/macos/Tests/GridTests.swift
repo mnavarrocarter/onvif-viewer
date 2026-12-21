@@ -382,15 +382,30 @@ final class GridModelTests: XCTestCase {
         XCTAssertFalse(tile.isHidden)
     }
 
-    func testCameraChangeRestartsAPlayingTile() throws {
+    func testStreamChangeRestartsAPlayingTileButARenameDoesNot() throws {
         let grid = makeGrid([camera(1, name: "Old")])
         let old = try XCTUnwrap(grid.tile(for: 1))
         old.play()
         grid.sync(cameras: [camera(1, name: "New")])
+        XCTAssertTrue(old === grid.tile(for: 1), "a rename keeps the stream")
+        XCTAssertEqual(old.camera.name, "New")
+        XCTAssertEqual(old.state, .connecting)
+
+        var moved = camera(1, name: "New")
+        moved = Camera(id: 1, name: "New", address: "other.local", username: "", model: "", serial: "",
+                       selectedProfile: nil, profiles: [], needsCredentials: false, invalidAddress: false)
+        grid.sync(cameras: [moved])
         let new = try XCTUnwrap(grid.tile(for: 1))
         XCTAssertFalse(old === new)
-        XCTAssertEqual(new.camera.name, "New")
         XCTAssertEqual(new.state, .connecting)
         XCTAssertEqual(old.state, .stopped)
+    }
+}
+
+final class SameStreamTests: XCTestCase {
+    func testRenameKeepsTheStreamButANewLowestProfileDoesNot() {
+        let a = camera(1, name: "A", profiles: [profile("lo", 640, 360), profile("hi", 1920, 1080)])
+        XCTAssertTrue(a.sameStream(as: camera(1, name: "B", profiles: [profile("lo", 640, 360), profile("hi", 1920, 1080)])))
+        XCTAssertFalse(a.sameStream(as: camera(1, name: "A", profiles: [profile("lo2", 320, 180), profile("hi", 1920, 1080)])))
     }
 }

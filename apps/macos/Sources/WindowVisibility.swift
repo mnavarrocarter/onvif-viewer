@@ -5,17 +5,23 @@ import SwiftUI
 /// covered or hidden. Tiles count a hidden window as out of view.
 struct WindowVisibility: NSViewRepresentable {
     let onChange: (Bool) -> Void
+    var onClose: () -> Void = {}
 
     func makeNSView(context: Context) -> Observer {
         let view = Observer()
         view.onChange = onChange
+        view.onClose = onClose
         return view
     }
 
-    func updateNSView(_ view: Observer, context: Context) { view.onChange = onChange }
+    func updateNSView(_ view: Observer, context: Context) {
+        view.onChange = onChange
+        view.onClose = onClose
+    }
 
     final class Observer: NSView {
         var onChange: ((Bool) -> Void)?
+        var onClose: (() -> Void)?
         private var tokens: [NSObjectProtocol] = []
 
         override func viewDidMoveToWindow() {
@@ -31,6 +37,10 @@ struct WindowVisibility: NSViewRepresentable {
                     self?.report()
                 }
             }
+            tokens.append(NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                    self?.onClose?()
+                })
             report()
         }
 

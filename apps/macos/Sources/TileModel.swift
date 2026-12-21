@@ -124,6 +124,12 @@ final class TileModel: ObservableObject, Identifiable {
         onChange?()
     }
 
+    /// Takes a saved change the stream does not depend on, without restarting it.
+    func adopt(_ camera: Camera) {
+        self.camera = camera
+        objectWillChange.send()
+    }
+
     /// Carries a wish to play over to a replacement tile whose view is still open.
     func markWasPlaying() { wasPlaying = true }
 

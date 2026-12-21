@@ -12,37 +12,45 @@ struct SidebarView: View {
         case camera(UInt64)
     }
 
-    private var selection: Binding<Row?> {
-        Binding(
-            get: {
-                switch grid.page {
-                case .grid: return .all
-                case .expanded(let id): return .camera(id)
-                }
-            },
-            set: { row in
-                switch row {
-                case .all: activateAll()
-                case .camera(let id): if let camera = cameras.first(where: { $0.id == id }) { activate(camera) }
-                case nil: break
-                }
-            })
+    /// The highlighted row. Arrow keys move it without opening anything; a click,
+    /// Return or Space activates it. It follows the page.
+    @State private var cursor: Row?
+
+    private var pageRow: Row {
+        switch grid.page {
+        case .grid: return .all
+        case .expanded(let id): return .camera(id)
+        }
+    }
+
+    private func activate(_ row: Row?) {
+        switch row {
+        case .all: activateAll()
+        case .camera(let id): if let camera = cameras.first(where: { $0.id == id }) { activate(camera) }
+        case nil: break
+        }
     }
 
     var body: some View {
-        List(selection: selection) {
+        List(selection: $cursor) {
             Label("All Cameras", systemImage: "square.grid.2x2")
                 .tag(Row.all)
                 .contentShape(Rectangle())
-                .onTapGesture { activateAll() }
+                .onTapGesture { cursor = .all; activateAll() }
             ForEach(cameras) { camera in
                 CameraRow(camera: camera, indicator: grid.indicator(for: camera))
                     .tag(Row.camera(camera.id))
                     .contentShape(Rectangle())
-                    .onTapGesture { activate(camera) }
+                    .onTapGesture { cursor = .camera(camera.id); activate(camera) }
             }
         }
         .listStyle(.sidebar)
+        .onAppear { cursor = pageRow }
+        .onChange(of: grid.page) { _, _ in cursor = pageRow }
+        .onKeyPress(keys: [.return, .space]) { _ in
+            activate(cursor)
+            return .handled
+        }
         .accessibilityLabel("Cameras")
     }
 }

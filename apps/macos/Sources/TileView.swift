@@ -113,9 +113,9 @@ struct GridView: View {
                                     height: GridLayout.tileHeight(width: layout.tileWidth, ratio: tile.camera.tileRatio),
                                     expand: { grid.expand(tile.id) })
                                     .padding(GridLayout.tilePadding / 2)
-                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { frame in
-                                        tile.setInViewport(TileVisibility.isVisible(frame: frame, in: viewport))
-                                    }
+                                    .onGeometryChange(for: Bool.self) {
+                                        TileVisibility.isVisible(frame: $0.frame(in: .named(Self.space)), in: viewport)
+                                    } action: { tile.setInViewport($0) }
                             }
                         }
                     }

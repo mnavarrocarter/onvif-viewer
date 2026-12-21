@@ -53,6 +53,10 @@ final class GridModel: ObservableObject {
             if let existing = tile(for: camera.id) {
                 if existing.camera == camera {
                     next.append(existing)
+                } else if existing.camera.sameStream(as: camera) {
+                    // A rename or other detail the tile's stream does not depend on.
+                    existing.adopt(camera)
+                    next.append(existing)
                 } else {
                     next.append(replace(existing, with: camera))
                 }
@@ -142,7 +146,7 @@ final class GridModel: ObservableObject {
         expandedPlayer = nil
         page = .grid
         tile(for: id)?.uncover()
-        setGrid(showing: true)
+        setGrid(showing: gridShowing)
     }
 
     /// The Loading page replaces everything: close all streams and views.

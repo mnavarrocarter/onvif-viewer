@@ -77,7 +77,7 @@ struct ContentView: View {
             .opacity(0)
             .accessibilityHidden(true)
         }
-        .background(WindowVisibility { grid.setWindowVisible($0) })
+        .background(WindowVisibility(onChange: { grid.setWindowVisible($0) }, onClose: { grid.closeAll() }))
         .sheet(isPresented: $adding) { AddCameraSheet(model: model) }
         .task {
             grid.makeConfig = { [model] camera in try await model.streamConfig(for: camera) }

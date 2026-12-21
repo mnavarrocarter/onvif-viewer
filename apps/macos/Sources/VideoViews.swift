@@ -2,20 +2,53 @@ import AVFoundation
 import AppKit
 import SwiftUI
 
-/// Hosts the renderer's display layer.
+/// Hosts the renderer's display layer as a sublayer of its own backing layer. The
+/// layer belongs to one view at a time: a tile that moves to another row gets a new
+/// view, and the old view's teardown must not take the layer away from it.
 struct VideoSurface: NSViewRepresentable {
     let renderer: VideoRenderer
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        view.wantsLayer = true
-        view.layer = renderer.layer
-        return view
-    }
+    func makeNSView(context: Context) -> SurfaceView { SurfaceView(renderer.layer) }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        // The layer belongs to one view at a time (tiles come and go with the grid).
-        if view.layer !== renderer.layer { view.layer = renderer.layer }
+    func updateNSView(_ view: SurfaceView, context: Context) { view.adopt(renderer.layer) }
+
+    static func dismantleNSView(_ view: SurfaceView, coordinator: ()) { view.release() }
+
+    final class SurfaceView: NSView {
+        private let video: CALayer
+
+        init(_ video: CALayer) {
+            self.video = video
+            super.init(frame: .zero)
+            wantsLayer = true
+            adopt(video)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func adopt(_ layer: CALayer) {
+            guard layer.superlayer !== self.layer else { return }
+            layer.removeFromSuperlayer()
+            self.layer?.addSublayer(layer)
+            layoutVideo()
+        }
+
+        /// Only removes the layer if this view still holds it.
+        func release() {
+            if video.superlayer === layer { video.removeFromSuperlayer() }
+        }
+
+        override func layout() {
+            super.layout()
+            layoutVideo()
+        }
+
+        private func layoutVideo() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            video.frame = bounds
+            CATransaction.commit()
+        }
     }
 }
 

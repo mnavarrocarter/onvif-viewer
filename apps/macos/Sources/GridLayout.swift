@@ -95,3 +95,15 @@ extension Camera {
         return [model, profile].filter { !$0.isEmpty }.joined(separator: " • ")
     }
 }
+
+extension Camera {
+    /// Whether a tile's stream is the same for `other`: the address, user name and
+    /// the lowest-resolution profile (docs/ui-spec/tiles-and-states.md, transitions).
+    func sameStream(as other: Camera) -> Bool {
+        address == other.address && username == other.username && invalidAddress == other.invalidAddress
+            && needsCredentials == other.needsCredentials
+            && lowestResolutionProfile?.token == other.lowestResolutionProfile?.token
+            && lowestResolutionProfile?.width == other.lowestResolutionProfile?.width
+            && lowestResolutionProfile?.height == other.lowestResolutionProfile?.height
+    }
+}
