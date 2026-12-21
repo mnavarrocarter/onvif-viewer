@@ -6,13 +6,19 @@
 //! each camera's RTP packet in arrival order, tagged with the [`Track`] it
 //! belongs to. The session keeps itself alive while it waits.
 //!
+//! [`Depacketizer`] turns the packets of an H.264 track into [`AccessUnit`]s:
+//! timestamped encoded pictures in Annex-B form, starting at the first
+//! keyframe, still without decoding anything.
+//!
 //! The crate knows nothing about GTK, GStreamer or HTTP, and holds credentials
 //! only in memory. Reconnecting after a failure is the caller's decision.
 
 mod auth;
+mod h264;
 mod session;
 mod track;
 
+pub use h264::{AccessUnit, Depacketizer, Parameters};
 pub use session::{Options, Packet, Session};
 pub use track::{MediaKind, Track};
 
