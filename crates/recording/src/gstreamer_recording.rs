@@ -207,9 +207,12 @@ fn drive(
         // is still prerolling can deadlock, because the event holds the
         // pipeline's state lock that completing the preroll needs.
         if stopping_since.is_some() && announced && !eos_sent && !muxer_finished {
-            if !pipeline.send_event(gst::event::Eos::new()) {
-                return Err("Could not finalize the recording.".into());
-            }
+            // The result says whether a source accepted the event, and
+            // rtspsrc answers false when its connection is already closing
+            // even though the EOS went through. The camera side may also not
+            // pass it on, so a stop is always completed by the EOS fallback
+            // and timeout below, never by this result.
+            let _ = pipeline.send_event(gst::event::Eos::new());
             eos_sent = true;
         }
         if let Some(since) = stopping_since {
@@ -343,11 +346,14 @@ fn build_pipeline(
     let weak_mux = mux.downgrade();
     let gate = Arc::new(TrackGate::new(settle));
     let all_added = Arc::clone(&gate);
-    source.connect_no_more_pads(move |_| {
-        all_added.open();
+    source.connect_no_more_pads(move |source| {
+        // rtspsrc exposes each track from its own thread, so this can run
+        // while another track's pad-added handler is still in flight.
+        all_added.all_pads_added(source.src_pads().len());
     });
     let added = Arc::clone(&gate);
     source.connect_pad_added(move |source, pad| {
+        let _handled = HandledPad(&added);
         let Some(caps) = pad.current_caps() else {
             return;
         };
@@ -405,6 +411,10 @@ struct TrackGate {
 #[derive(Default)]
 struct GateState {
     open: bool,
+    /// How many pads rtspsrc had exposed when it reported all tracks added.
+    expected_pads: Option<usize>,
+    /// How many of the pad-added handlers have finished.
+    handled_pads: usize,
     first_track: Option<Instant>,
     held: Vec<(gst::Pad, gst::PadProbeId)>,
 }
@@ -432,6 +442,28 @@ impl TrackGate {
             settle,
             state: Mutex::default(),
             awaiting_keyframes: Arc::default(),
+        }
+    }
+
+    /// Opens the gate once every pad rtspsrc exposed has been handled. A
+    /// handler that is still running must get its track recorded, not
+    /// discarded as late.
+    fn all_pads_added(&self, pads: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.expected_pads = Some(pads);
+        if state.handled_pads >= pads {
+            Self::release(&mut state);
+        }
+    }
+
+    fn pad_handled(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.handled_pads += 1;
+        if state
+            .expected_pads
+            .is_some_and(|pads| state.handled_pads >= pads)
+        {
+            Self::release(&mut state);
         }
     }
 
@@ -468,6 +500,15 @@ impl TrackGate {
         for (pad, probe) in state.held.drain(..) {
             pad.remove_probe(probe);
         }
+    }
+}
+
+/// Counts a pad-added handler as finished when it returns, however it does.
+struct HandledPad<'a>(&'a TrackGate);
+
+impl Drop for HandledPad<'_> {
+    fn drop(&mut self) {
+        self.0.pad_handled();
     }
 }
 
@@ -1278,12 +1319,21 @@ mod tests {
         )
         .unwrap();
         let started = Instant::now();
-        let (commands, events, worker) = spawn_worker(pipeline, gate, &path);
+        let (commands, events, worker) = spawn_worker(pipeline, Arc::clone(&gate), &path);
         assert_eq!(
             events.recv_timeout(Duration::from_secs(20)),
             Ok(Event::Started)
         );
         let took = started.elapsed();
+        // Started only means the pipeline is playing: rtspsrc is still
+        // connecting and adding tracks. Stopping before the gate opens would
+        // record whichever tracks happened to be added by then, so wait for
+        // the tracks to be released and the video to reach its keyframe.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !gate.is_open() || gate.awaiting_keyframe() {
+            assert!(Instant::now() < deadline, "the camera never started");
+            thread::sleep(Duration::from_millis(20));
+        }
         thread::sleep(Duration::from_millis(1500));
         commands.send(Command::Stop).unwrap();
         assert_eq!(
@@ -1295,6 +1345,26 @@ mod tests {
         let mut tracks = played_tracks(&path);
         tracks.sort();
         (took, tracks)
+    }
+
+    #[test]
+    fn the_gate_waits_for_pad_handlers_still_running_when_all_pads_are_added() {
+        let gate = TrackGate::new(Duration::from_secs(3600));
+        // rtspsrc reported both pads, but only one handler has finished.
+        gate.pad_handled();
+        gate.all_pads_added(2);
+        assert!(!gate.is_open());
+        gate.pad_handled();
+        assert!(gate.is_open());
+    }
+
+    #[test]
+    fn the_gate_opens_when_the_last_handler_finishes_after_the_report() {
+        let gate = TrackGate::new(Duration::from_secs(3600));
+        gate.all_pads_added(1);
+        assert!(!gate.is_open());
+        gate.pad_handled();
+        assert!(gate.is_open());
     }
 
     #[test]
