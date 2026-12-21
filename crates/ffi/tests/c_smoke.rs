@@ -1,11 +1,21 @@
-//! Compiles `smoke.c` against the committed header and links the cdylib, to
-//! prove a C program can use the library. Unix only for now; the macOS and
-//! Windows CI jobs come with the build jobs for those platforms.
+//! Compiles `smoke.c` against the committed header and links the library both
+//! ways a native app can, as the shared library and as the static library, to
+//! prove a C program can use it.
+//!
+//! Unix only: the Windows job builds and tests the crate but does not compile
+//! C, because that needs the MSVC environment (`cl`, `link`) on the path, which
+//! `cargo test` does not set up.
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
+/// The tests rebuild the library in the shared target directory, so they run
+/// one at a time; one must not replace the library while another links it.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The C compiler, or `None` where there is none (and it does not matter).
 fn c_compiler() -> Option<String> {
     let candidate = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     Command::new(&candidate)
@@ -16,57 +26,82 @@ fn c_compiler() -> Option<String> {
         .map(|_| candidate)
 }
 
-#[test]
-fn a_c_program_can_link_and_call_the_library() {
-    let Some(cc) = c_compiler() else {
-        // Locally a missing compiler is no reason to fail; in CI it would
-        // hide that the test never ran.
+/// Where the library is built: the profile directory this test runs from.
+struct Build {
+    target_dir: PathBuf,
+    profile_dir: PathBuf,
+    profile: String,
+}
+
+impl Build {
+    fn locate() -> Self {
+        let exe = std::env::current_exe().unwrap();
+        let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+        let target_dir = profile_dir.parent().unwrap().to_path_buf();
+        // The profile directory is named after the profile, except that `dev`
+        // builds go to `debug`.
+        let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
+            Some("debug") | None => "dev",
+            Some(name) => name,
+        }
+        .to_owned();
+        Self {
+            target_dir,
+            profile_dir,
+            profile,
+        }
+    }
+
+    fn cargo(&self, subcommand: &str) -> Command {
+        let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        cargo
+            .args([subcommand, "--package", "viewer-ffi", "--locked"])
+            .arg("--target-dir")
+            .arg(&self.target_dir)
+            .args(["--profile", &self.profile]);
+        cargo
+    }
+
+    /// `cargo test` builds only the rlib, so build the cdylib and staticlib
+    /// into the same target directory and profile the test itself runs from.
+    fn libraries(&self) {
         assert!(
-            std::env::var_os("CI").is_none(),
-            "no C compiler found (set CC to a single executable)"
+            self.cargo("build").status().unwrap().success(),
+            "cargo build failed"
         );
-        eprintln!("skipping: no C compiler found (set CC to choose one)");
-        return;
-    };
+    }
+
+    /// The system libraries the static library needs at link time (SQLite on
+    /// Linux, frameworks on macOS), as the Rust compiler reports them.
+    fn native_static_libs(&self) -> Vec<String> {
+        let output = self
+            .cargo("rustc")
+            .args(["--lib", "--", "--print=native-static-libs"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "cargo rustc failed:\n{stderr}");
+        let flags = stderr
+            .lines()
+            .find_map(|line| line.split_once("native-static-libs:").map(|(_, rest)| rest))
+            .unwrap_or_else(|| panic!("rustc listed no native libraries:\n{stderr}"));
+        flags.split_whitespace().map(str::to_owned).collect()
+    }
+}
+
+/// Compiles `smoke.c` with `link_args` and runs the program.
+fn compile_and_run(cc: &str, build: &Build, name: &str, link_args: &[String]) {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
-    // `cargo test` builds only the rlib, so build the cdylib into the same
-    // target directory and profile the test itself runs from.
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-    let target_dir = profile_dir.parent().unwrap();
-    let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    build
-        .args([
-            "build",
-            "--package",
-            "viewer-ffi",
-            "--locked",
-            "--target-dir",
-        ])
-        .arg(target_dir);
-    // The profile directory is named after the profile, except that `dev`
-    // builds go to `debug`.
-    let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
-        Some("debug") | None => "dev",
-        Some(name) => name,
-    };
-    build.args(["--profile", profile]);
-    assert!(build.status().unwrap().success(), "cargo build failed");
-
-    let work = profile_dir.join("c_smoke");
+    let work = build.profile_dir.join("c_smoke");
     std::fs::create_dir_all(&work).unwrap();
-    let program = work.join("smoke");
+    let program = work.join(name);
     let compile = Command::new(cc)
         .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-o"])
         .arg(&program)
         .arg(crate_dir.join("tests/smoke.c"))
         .arg("-I")
         .arg(crate_dir.join("include"))
-        .arg("-L")
-        .arg(&profile_dir)
-        .arg("-lviewer_ffi")
-        .arg(format!("-Wl,-rpath,{}", profile_dir.display()))
+        .args(link_args)
         .output()
         .unwrap();
     assert!(
@@ -81,4 +116,56 @@ fn a_c_program_can_link_and_call_the_library() {
         "C smoke test failed:\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+}
+
+fn require_c_compiler() -> Option<String> {
+    let cc = c_compiler();
+    if cc.is_none() {
+        // Locally a missing compiler is no reason to fail; in CI it would
+        // hide that the test never ran.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "no C compiler found (set CC to a single executable)"
+        );
+        eprintln!("skipping: no C compiler found (set CC to choose one)");
+    }
+    cc
+}
+
+#[test]
+fn a_c_program_can_link_the_shared_library() {
+    let Some(cc) = require_c_compiler() else {
+        return;
+    };
+    let _guard = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let build = Build::locate();
+    build.libraries();
+    let link_args = [
+        "-L".to_owned(),
+        build.profile_dir.display().to_string(),
+        "-lviewer_ffi".to_owned(),
+        format!("-Wl,-rpath,{}", build.profile_dir.display()),
+    ];
+    compile_and_run(&cc, &build, "smoke_shared", &link_args);
+}
+
+#[test]
+fn a_c_program_can_link_the_static_library() {
+    let Some(cc) = require_c_compiler() else {
+        return;
+    };
+    let _guard = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let build = Build::locate();
+    build.libraries();
+    // Naming the archive keeps the linker from picking the shared library that
+    // sits next to it.
+    let archive: &Path = &build.profile_dir.join("libviewer_ffi.a");
+    assert!(archive.exists(), "{} was not built", archive.display());
+    let mut link_args = vec![archive.display().to_string()];
+    link_args.extend(build.native_static_libs());
+    compile_and_run(&cc, &build, "smoke_static", &link_args);
 }

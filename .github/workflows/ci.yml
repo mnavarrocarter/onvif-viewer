@@ -64,3 +64,33 @@ jobs:
       # Fails when crates/ffi/include/viewer.h differs from what cbindgen
       # generates from the source; fix with `crates/ffi/scripts/header.sh update`.
       - run: crates/ffi/scripts/header.sh check
+
+  # The native apps link the ffi crate on every desktop platform, so build both
+  # library kinds (shared and static) and run its tests on macOS and Windows.
+  # Only this crate is built there: GTK, GStreamer and the keyring stay Linux.
+  ffi-native:
+    name: FFI (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            libraries: libviewer_ffi.dylib libviewer_ffi.a
+          - name: Windows
+            os: windows-latest
+            libraries: viewer_ffi.dll viewer_ffi.lib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --package viewer-ffi --locked
+      - name: Check the libraries were built
+        shell: bash
+        run: |
+          for library in ${{ matrix.libraries }}; do
+            test -f "target/debug/$library" || { echo "missing target/debug/$library"; exit 1; }
+          done
+      # Includes the header drift test, which also proves the checkout kept LF.
+      - run: cargo test --package viewer-ffi --locked
