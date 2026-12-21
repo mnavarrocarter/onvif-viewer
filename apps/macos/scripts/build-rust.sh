@@ -44,4 +44,9 @@ done
 mkdir -p "$out_dir"
 # lipo with a single input just copies it, so one code path serves both cases.
 lipo -create "${libraries[@]}" -output "$out_dir/libviewer_ffi.a.tmp"
-mv "$out_dir/libviewer_ffi.a.tmp" "$out_dir/libviewer_ffi.a"
+# Keep the old file when nothing changed so Xcode does not relink.
+if cmp -s "$out_dir/libviewer_ffi.a.tmp" "$out_dir/libviewer_ffi.a"; then
+  rm "$out_dir/libviewer_ffi.a.tmp"
+else
+  mv "$out_dir/libviewer_ffi.a.tmp" "$out_dir/libviewer_ffi.a"
+fi

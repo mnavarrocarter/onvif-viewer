@@ -50,10 +50,10 @@ targets:
         PRODUCT_NAME: ONVIF Viewer
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
         # viewer.h is the checked-in header of crates/ffi.
-        HEADER_SEARCH_PATHS: $(SRCROOT)/../../crates/ffi/include
+        HEADER_SEARCH_PATHS: "\"$(SRCROOT)/../../crates/ffi/include\""
         # The static library from the build phase below. It does not bundle
         # system libraries, so link what it needs (see crates/ffi/README.md).
-        LIBRARY_SEARCH_PATHS: $(DERIVED_FILE_DIR)/rust
+        LIBRARY_SEARCH_PATHS: "\"$(DERIVED_FILE_DIR)/rust\""
         OTHER_LDFLAGS: [-lviewer_ffi, -liconv, -framework, CoreFoundation]
     preBuildScripts:
       - name: Build viewer-ffi (Rust)
