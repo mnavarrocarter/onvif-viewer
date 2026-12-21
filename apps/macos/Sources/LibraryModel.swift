@@ -70,6 +70,17 @@ final class LibraryModel: ObservableObject {
         return try await StreamSource.config(for: camera, password: password)
     }
 
+    /// Opens pan/tilt for a camera profile. Reads the Keychain, so the password
+    /// comes off the main thread; the worker itself runs in the core.
+    func openPtz(
+        camera: Camera, profile: String, onEvent: @escaping @Sendable @MainActor (PtzSession.Event) -> Void
+    ) async throws -> PtzDriver {
+        guard let library else { throw ViewerError(status: -1, message: "The camera library is not open.") }
+        let id = camera.id
+        let password = try await Task.detached { try library.password(forCameraID: id) }.value
+        return try PtzSession(camera: camera, password: password, profile: profile, onEvent: onEvent)
+    }
+
     /// Saves a camera and shows the library again. Throws the core's message
     /// when the save fails; the sheet shows it. Once the camera is saved the
     /// call succeeds even if reading the library back fails, so the user

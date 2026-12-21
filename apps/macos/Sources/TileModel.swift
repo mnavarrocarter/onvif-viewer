@@ -9,6 +9,8 @@ final class TileModel: ObservableObject, Identifiable {
     nonisolated static let pauseDelay: Duration = .seconds(10)
 
     let player: PlayerModel
+    /// The tile's PTZ toggle, pan/tilt link and digital zoom.
+    let input: SurfaceInput
     nonisolated let id: UInt64
     private(set) var camera: Camera
 
@@ -26,13 +28,15 @@ final class TileModel: ObservableObject, Identifiable {
     var onChange: (() -> Void)?
 
     init(camera: Camera, pauseDelay: Duration = TileModel.pauseDelay,
-         player: PlayerModel? = nil,
+         player: PlayerModel? = nil, openPtz: PtzOpen? = nil,
          makeConfig: @escaping (Camera) async throws -> StreamSession.Config) {
         self.camera = camera
         self.id = camera.id
         self.pauseDelay = pauseDelay
         let tileCamera = camera.forTile
         self.player = player ?? PlayerModel(camera: tileCamera) { try await makeConfig(tileCamera) }
+        // Pan/tilt of a tile uses the lowest-resolution profile, the one it plays.
+        self.input = SurfaceInput(camera: tileCamera, open: openPtz)
         self.player.onStateChange = { [weak self] _ in
             self?.refreshPauseTimer()
             self?.onChange?()
@@ -127,6 +131,8 @@ final class TileModel: ObservableObject, Identifiable {
     /// Takes a saved change the stream does not depend on, without restarting it.
     func adopt(_ camera: Camera) {
         self.camera = camera
+        // A saved change turns the toggle off; the zoom stays (the stream did not reconnect).
+        input.setOn(false)
         objectWillChange.send()
     }
 
@@ -138,6 +144,7 @@ final class TileModel: ObservableObject, Identifiable {
         pauseTask = nil
         player.onStateChange = nil
         onChange = nil
+        input.shutdown()
         player.stop()
     }
 }
