@@ -1,7 +1,7 @@
 //! How the main window arranges its camera tiles: as many columns as make
 //! the tiles largest, given the window's width and height.
 
-use crate::storage::Source;
+use viewer_core::storage::Source;
 
 pub(crate) const GRID_MARGIN: i32 = 24;
 pub(crate) const GRID_SPACING: i32 = 18;

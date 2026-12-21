@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use adw::glib;
 use tokio::sync::oneshot;
 
-use crate::storage::{Source, SourceStore, StorageError};
+use viewer_core::storage::{Source, SourceStore, StorageError};
 
 pub(crate) type StoreResult<T> = Result<T, String>;
 
@@ -215,8 +215,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::storage::MemoryStore;
     use crate::testing::with_main_context;
+    use viewer_core::storage::MemoryStore;
 
     /// What the test store does next.
     #[derive(Default)]

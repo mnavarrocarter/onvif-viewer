@@ -11,7 +11,7 @@ use tokio::sync::{oneshot, watch};
 use crate::library::Library;
 use crate::library_store::await_store;
 use crate::settings;
-use crate::storage::Source;
+use viewer_core::storage::Source;
 
 struct AddState {
     window: adw::Window,

@@ -13,10 +13,10 @@ use crate::grid_layout::{GRID_MARGIN, grid_layout, source_ratio};
 use crate::library_store::{
     Answer, LibraryStore, Reply, StoreRequest, StoreResult, await_store, failed_operation,
 };
-use crate::storage::Source;
 #[cfg(feature = "lan-viewer")]
 use crate::web_controller;
 use crate::{feed, grid_playback, ptz, settings, stream};
+use viewer_core::storage::Source;
 
 fn same_source(a: &Source, b: &Source) -> bool {
     a.id == b.id

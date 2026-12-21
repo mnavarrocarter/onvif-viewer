@@ -9,7 +9,6 @@ mod library_store;
 mod ptz;
 mod recorder;
 mod settings;
-mod storage;
 mod stream;
 #[cfg(test)]
 mod testing;
@@ -36,9 +35,10 @@ use adw::gtk;
 use adw::prelude::*;
 use adw::{Application, ApplicationWindow};
 use grid_layout::{GRID_MARGIN, GRID_SPACING};
+use keyring_secrets::KeyringSecrets;
 use library::Library;
 use library_store::{LibraryStore, start_store_worker};
-use storage::PersistentStore;
+use viewer_core::storage::PersistentStore;
 
 const APP_ID: &str = "io.github.onvif_viewer.OnvifViewer";
 
@@ -161,7 +161,9 @@ fn build_ui(app: &Application) {
         header_add: add.downgrade(),
         #[cfg(feature = "lan-viewer")]
         web,
-        store: LibraryStore::new(start_store_worker(PersistentStore::open)),
+        store: LibraryStore::new(start_store_worker(|| {
+            PersistentStore::open(Box::new(KeyringSecrets))
+        })),
         sources: RefCell::new(Vec::new()),
         feeds: RefCell::new(HashMap::new()),
         tiles: RefCell::new(HashMap::new()),

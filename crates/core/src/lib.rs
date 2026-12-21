@@ -4,3 +4,4 @@
 pub mod ptz_lease;
 pub mod reconnect;
 pub mod secrets;
+pub mod storage;

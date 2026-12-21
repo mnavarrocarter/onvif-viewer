@@ -10,8 +10,8 @@ use gst::prelude::*;
 use gstreamer as gst;
 use tokio::sync::{oneshot, watch};
 
-use crate::storage::Source;
 use viewer_core::reconnect::StartError;
+use viewer_core::storage::Source;
 
 // Keep the RTSP jitter buffer bounded without forcing sinks to run unsynchronized.
 const RTSP_LATENCY_MS: u32 = 500;
