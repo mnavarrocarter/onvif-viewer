@@ -41,6 +41,7 @@ use stream::{AccessUnit, Credentials, Options, Parameters, VideoStream};
 use tokio::sync::Notify;
 use viewer_core::reconnect::Backoff;
 
+use crate::recorder::{Control, Texts};
 use crate::{Failure, ViewerStatus, guard};
 
 /// How long `viewer_stream_stop` lets the camera be told the session is over,
@@ -219,6 +220,23 @@ pub struct ViewerStream {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     session_thread: ThreadId,
+    /// The strings of the last recording status given out, which stay valid
+    /// until the next one.
+    texts: Option<Texts>,
+}
+
+impl ViewerStream {
+    pub(crate) fn control(&self) -> &Control {
+        &self.shared.recording
+    }
+
+    pub(crate) fn session_thread(&self) -> ThreadId {
+        self.session_thread
+    }
+
+    pub(crate) fn keep_texts(&mut self, texts: Texts) -> &Texts {
+        self.texts.insert(texts)
+    }
 }
 
 /// What the handle and its session thread share.
@@ -228,6 +246,8 @@ struct Shared {
     /// Set when the handle was freed from one of its own callbacks: the thread
     /// is left to wind down on its own, and says nothing more.
     silent: AtomicBool,
+    /// The recording of this session, if any.
+    recording: Control,
 }
 
 impl Shared {
@@ -344,6 +364,11 @@ fn bytes(slice: Option<&[u8]>) -> (*const u8, usize) {
 
 /// The picture size the parameter sets announce, or `(0, 0)` when unknown.
 fn picture_size(parameters: &Parameters) -> (u32, u32) {
+    video_config(parameters).map_or((0, 0), |config| config.size())
+}
+
+/// The track description of a file that holds pictures with `parameters`.
+pub(crate) fn video_config(parameters: &Parameters) -> Result<VideoConfig, recording::mkv::Error> {
     let codec = match parameters.codec {
         stream::Codec::H264 => VideoCodec::H264,
         stream::Codec::H265 => VideoCodec::H265,
@@ -354,7 +379,6 @@ fn picture_size(parameters: &Parameters) -> (u32, u32) {
         parameters.sps.clone(),
         parameters.pps.clone(),
     )
-    .map_or((0, 0), |config| config.size())
 }
 
 /// Why a connection ended.
@@ -479,6 +503,9 @@ async fn play(job: &Job, shared: &Shared) {
                     // follows a gap, whatever the depacketizer saw.
                     let discontinuity = unit.discontinuity || (first && reconnected);
                     sink.frame(&unit, pts, discontinuity);
+                    shared
+                        .recording
+                        .feed(&unit, pts, announced.as_ref(), &|| sink.deliver());
                     first = false;
                     reconnected = true;
                 }
@@ -523,6 +550,9 @@ fn run(runtime: tokio::runtime::Runtime, job: Job, shared: Arc<Shared>) {
         };
         sink.status(ViewerStreamState::Error, 0, Duration::ZERO, Some(&problem));
     }
+    // A recording that is still going is completed before the last event, so
+    // that the file is whole by the time the app hears the session is over.
+    shared.recording.end_session(&|| sink.deliver());
     // Nothing of the session is left that could call back after this.
     sink.status(ViewerStreamState::Stopped, 0, Duration::ZERO, None);
     // A host name lookup that `stop` cancelled may still be running on the
@@ -632,6 +662,7 @@ pub unsafe extern "C" fn viewer_stream_start(
             stop: AtomicBool::new(false),
             wake: Notify::new(),
             silent: AtomicBool::new(false),
+            recording: Control::default(),
         });
         let job = Job {
             url,
@@ -652,6 +683,7 @@ pub unsafe extern "C" fn viewer_stream_start(
             shared,
             session_thread: thread.thread().id(),
             thread: Some(thread),
+            texts: None,
         });
         // SAFETY: `out` is non-null and writable, as above.
         unsafe { out.write(Box::into_raw(stream)) };

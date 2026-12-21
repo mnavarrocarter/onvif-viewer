@@ -57,7 +57,8 @@ P/Invoke against the shared library with the same signatures.
   must treat an unknown status as a failure). The structs a caller fills in or
   reads field by field (`ViewerCamera`, `ViewerProfile`, `ViewerSecretStore`, `ViewerStreamConfig`,
   `ViewerStreamCallbacks`, `ViewerCodecParameters`, `ViewerFrame`,
-  `ViewerStreamStatus`, `ViewerPtzCallbacks`; flags in them are one
+  `ViewerStreamStatus`, `ViewerPtzCallbacks`, `ViewerRecordingConfig`,
+  `ViewerRecordingStatus`; flags in them are one
   byte, so a C# caller marshals them as `byte`/`U1`)
   have a fixed layout: adding, removing or reordering a field changes it, so
   that bumps the version. `viewer_version()` is the package version, for display.
@@ -243,10 +244,80 @@ viewer_ptz_free(ptz);
   waits and `_BUSY` is reported once; it starts when the other viewer stops or
   its movement times out. Another process is not arbitrated.
 
+## Recording
+
+`viewer_stream_start_recording` copies what a running stream session receives
+into a Matroska (`.mkv`) file, without decoding or re-encoding. It is a tee on
+the session's own frames, so the app needs no frame callback of its own, and
+the file uses the session timeline of `ViewerFrame::pts_us`, shifted to start
+at 0.
+
+```c
+static void on_recording(void *user, const ViewerRecordingStatus *s) { /* s->state, s->path, s->bytes */ }
+
+ViewerRecordingConfig rec = {.path = "/path/to/camera.mkv", .user_data = app, .on_status = on_recording};
+viewer_stream_start_recording(stream, &rec);
+/* ... */
+ViewerRecordingStatus status;
+viewer_stream_recording_status(stream, &status);   /* poll: status.bytes, status.duration_us */
+viewer_stream_stop_recording(stream, &status);     /* file is complete when this returns */
+```
+
+- **Start.** The file is created by the call, so a bad path fails it. An
+  existing file is never overwritten. The first picture written is the
+  session's next keyframe that comes with codec parameters, which can be some
+  seconds away; until then the state is `VIEWER_RECORDING_STATE_WAITING`. A
+  recording that stops before that leaves no file behind.
+- **Stop.** `viewer_stream_stop_recording` is synchronous: when it returns the
+  file is complete (the Segment size, Duration and Cues are written) and no
+  recording callback runs again. It sends no event itself, since it runs on
+  your thread; the outcome comes back in its out-parameter. `viewer_stream_stop`
+  and `viewer_stream_free` finish an active recording too, before the last
+  `stopped` stream status, and tell the recording callback with a
+  `VIEWER_RECORDING_STATE_STOPPED` event.
+- **Status.** Poll `viewer_stream_recording_status` for the state, the bytes
+  written and the length of the video so far. Recording callbacks (the first
+  picture written, a new file, a failure, the end of the session) run on the
+  session's thread, under the stream's rules above. A recording callback must
+  not call the recording functions (they are refused with
+  `VIEWER_STATUS_INVALID_ARGUMENT`). The strings in a status you poll are
+  valid until the next recording call on the same handle.
+- **Reconnects.** A reconnect with the same codec parameters goes on in the
+  same file: the timeline has moved on by the time the camera was away, which
+  shows as a gap, and the file resumes at a keyframe.
+- **Codec parameters change.** A Matroska track has one set of parameters, so
+  when a keyframe arrives with different ones (a new resolution, another codec),
+  the file is finished (`VIEWER_RECORDING_STATE_FILE_FINISHED`) and recording
+  goes on in a new file whose name has a number before the extension
+  (`camera.mkv`, `camera-1.mkv`), starting at time 0. `file_index` tells which.
+  An existing file is skipped, never overwritten.
+  If the new file cannot be started, the recording ends with a failure.
+- **Errors.** A failure to write or finish a file (a full disk, for instance)
+  ends the recording with `VIEWER_RECORDING_STATE_FAILED`, an error code and a
+  message. The stream session is not affected, and a new recording can start.
+  A file whose write failed is left as it was; it plays up to its last
+  complete cluster. After a failure that is not an I/O error, such as a
+  picture the file cannot take, the file is completed.
+- **Where it starts.** A keyframe is what the stream crate calls one: an IDR
+  picture, an H.265 CRA or BLA, or a picture with a recovery point SEI message
+  (cameras that refresh gradually send those). A file may therefore start with
+  a picture that shows artifacts until the refresh completes.
+- **Disk I/O.** Pictures are written on the session's thread, a cluster at a
+  time, so a slow disk delays the stream reads, and the recording functions
+  (the status poll included) wait for a write in progress. Record to a local
+  disk.
+- **Audio.** There is none: the `stream` crate yields video only, so files
+  have one video track. Audio will be added to this API when the stream crate
+  delivers it.
+- **Crash safety.** The file is written a cluster (up to five seconds) at a
+  time, so a process that dies keeps all but the last cluster, readable by
+  players that scan the file, though without Cues or a Duration.
+
 ## Changing the C API
 
 Edit the `extern "C"` items in `src/lib.rs` and the modules it declares
-(`src/library.rs`, `src/frames.rs`, `src/ptz.rs`), then regenerate the header:
+(`src/library.rs`, `src/frames.rs`, `src/ptz.rs`, `src/recorder.rs`), then regenerate the
+header:
 
 ```sh
 crates/ffi/scripts/header.sh update
@@ -273,4 +344,10 @@ which uses cbindgen as a library, so there is nothing extra to install. Bump
   reconnecting, credentials, and that no callback runs after stop returns.
 - `tests/ptz.rs` drives the PTZ control through the exported functions against
   a fake ONVIF camera on a local socket.
+- `tests/recording.rs` records the same synthetic camera through the recording
+  functions and checks the files: a small reader of the Matroska structure
+  (Segment size, Duration, Cues, the first block a keyframe, track and block
+  counts), and a decode with `ffprobe` and `ffmpeg` when they are installed
+  (skipped otherwise). It also covers reconnects, a change of codec
+  parameters, stopping and freeing the session, and errors.
 - `tests/header.rs` is the header drift check.

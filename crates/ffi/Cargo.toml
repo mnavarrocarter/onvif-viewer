@@ -14,8 +14,8 @@ viewer-core = { path = "../core" }
 # The camera library speaks in ONVIF profiles.
 onvif = { path = "../onvif" }
 stream = { path = "../stream" }
-# Only the Matroska writer's SPS reader, to report the picture size; GStreamer
-# stays off.
+# The Matroska writer, for recording, and its SPS reader, to report the picture
+# size. GStreamer stays off.
 recording = { path = "../recording", default-features = false }
 # Each stream session runs a small current-thread runtime of its own.
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
