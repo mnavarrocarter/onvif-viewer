@@ -14,10 +14,10 @@ use crate::grid_layout::{GRID_MARGIN, grid_layout, source_ratio};
 use crate::library_store::{
     Answer, LibraryStore, Reply, StoreRequest, StoreResult, await_store, failed_operation,
 };
-#[cfg(feature = "lan-viewer")]
-use crate::web_controller;
 use crate::{feed, grid_playback, ptz, settings, stream};
 use viewer_core::storage::Source;
+#[cfg(feature = "lan-viewer")]
+use web_server::controller;
 
 fn same_source(a: &Source, b: &Source) -> bool {
     a.id == b.id
@@ -99,7 +99,7 @@ pub(crate) struct Library {
     pub(crate) toasts: adw::ToastOverlay,
     pub(crate) header_add: glib::WeakRef<gtk::Button>,
     #[cfg(feature = "lan-viewer")]
-    pub(crate) web: web_controller::Controller,
+    pub(crate) web: controller::Controller,
     pub(crate) store: Rc<LibraryStore>,
     pub(crate) sources: RefCell<Vec<Source>>,
     pub(crate) feeds: RefCell<HashMap<u64, Vec<glib::WeakRef<adw::Window>>>>,

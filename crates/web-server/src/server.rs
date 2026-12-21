@@ -1,8 +1,8 @@
-//! HTTP and signaling run off the GTK thread. Camera data is copied at refresh.
+//! HTTP and signaling run off the UI thread. Camera data is copied at refresh.
 use crate::{
-    web_config::Config,
-    web_ptz::PtzLeases,
-    web_security::{self, Login},
+    config::Config,
+    ptz::PtzLeases,
+    security::{self, Login},
 };
 use axum::{
     Json, Router,
@@ -64,7 +64,7 @@ struct App {
     sessions: Mutex<HashMap<String, Session>>,
     ptz: Arc<PtzLeases>,
     ptz_support: PtzSupportCache,
-    logins: web_security::LoginThrottle,
+    logins: security::LoginThrottle,
 }
 
 /// Bounds on what clients can hold open, so idle or slow connections cannot exhaust
@@ -169,7 +169,7 @@ pub fn start(config: Config, sources: Sources) -> Result<Server, StartError> {
     start_with(config, sources, LIMITS)
 }
 fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server, StartError> {
-    crate::web_config::validate(&config).map_err(|e| e.to_string())?;
+    crate::config::validate(&config).map_err(|e| e.to_string())?;
     let address = SocketAddr::new(config.bind, config.port);
     let listener = TcpListener::bind(address).map_err(|e| StartError {
         message: format!("Cannot listen for the LAN viewer on {address}: {e}"),
@@ -195,7 +195,7 @@ fn start_with(config: Config, sources: Sources, limits: Limits) -> Result<Server
         sessions: Mutex::new(HashMap::new()),
         ptz: Arc::new(PtzLeases::default()),
         ptz_support: PtzSupportCache::default(),
-        logins: web_security::LoginThrottle::default(),
+        logins: security::LoginThrottle::default(),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -346,7 +346,7 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !web_security::allowed_host(authority, app.config.port, &app.extra_hosts) {
+    if !security::allowed_host(authority, app.config.port, &app.extra_hosts) {
         return (StatusCode::BAD_REQUEST, "Invalid Host").into_response();
     }
     let auth = req
@@ -361,7 +361,7 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
     // only attempts that supply credentials are counted and throttled.
     let login = match auth {
         Some(_) => app.logins.attempt(client, Instant::now(), || {
-            web_security::authenticate(auth, &app.config.username, &app.config.password)
+            security::authenticate(auth, &app.config.username, &app.config.password)
         }),
         None => Login::Denied {
             slow_down: Duration::ZERO,
@@ -396,7 +396,7 @@ async fn security(State(app): State<Arc<App>>, req: Request, next: Next) -> Resp
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok());
-        if !web_security::same_origin(origin, authority) {
+        if !security::same_origin(origin, authority) {
             return (StatusCode::FORBIDDEN, "Origin rejected").into_response();
         }
     }

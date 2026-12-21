@@ -1640,28 +1640,17 @@ dependencies = [
 name = "onvif-viewer"
 version = "0.2.0"
 dependencies = [
- "axum",
- "base64 0.22.1",
  "chrono",
  "gstreamer",
- "hyper",
- "hyper-util",
  "keyring",
  "libadwaita",
  "onvif",
  "recording",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
  "tempfile",
  "tokio",
- "tower-service",
  "url",
- "uuid",
  "viewer-core",
- "web-media",
+ "web-server",
 ]
 
 [[package]]
@@ -2736,6 +2725,28 @@ dependencies = [
  "gstreamer",
  "gstreamer-sdp",
  "gstreamer-webrtc",
+]
+
+[[package]]
+name = "web-server"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "hyper",
+ "hyper-util",
+ "onvif",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tower-service",
+ "url",
+ "uuid",
+ "viewer-core",
+ "web-media",
 ]
 
 [[package]]
