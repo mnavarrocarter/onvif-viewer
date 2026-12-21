@@ -9,6 +9,9 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
+use viewer_core::secrets::SecretStore;
+
+use crate::keyring_secrets::KeyringSecrets;
 
 #[derive(Clone)]
 pub struct Source {
@@ -98,22 +101,6 @@ impl SourceStore for MemoryStore {
     }
 }
 
-// Secret identifiers are random and never reused. A durable cleanup queue bridges
-// SQLite transactions and Secret Service, which cannot participate in them.
-trait Secrets: Send {
-    fn get(&self, key: &str) -> Result<Option<String>, StorageError>;
-    fn set(&self, key: &str, password: &str) -> Result<(), StorageError>;
-    fn delete(&self, key: &str) -> Result<(), StorageError>;
-}
-
-struct KeyringSecrets;
-
-fn secret_error() -> StorageError {
-    error(
-        "Cannot access the password store. Unlock GNOME Keyring and check that Secret Service is running",
-    )
-}
-
 fn error(message: &'static str) -> StorageError {
     io::Error::other(message).into()
 }
@@ -124,39 +111,12 @@ fn database_error() -> StorageError {
     )
 }
 
-impl KeyringSecrets {
-    fn entry(key: &str) -> Result<keyring::Entry, StorageError> {
-        keyring::Entry::new("onvif-viewer", key).map_err(|_| secret_error())
-    }
-}
-
-impl Secrets for KeyringSecrets {
-    fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
-        match Self::entry(key)?.get_password() {
-            Ok(password) => Ok(Some(password)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(secret_error()),
-        }
-    }
-
-    fn set(&self, key: &str, password: &str) -> Result<(), StorageError> {
-        Self::entry(key)?
-            .set_password(password)
-            .map_err(|_| secret_error())
-    }
-
-    fn delete(&self, key: &str) -> Result<(), StorageError> {
-        match Self::entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(secret_error()),
-        }
-    }
-}
-
 pub struct PersistentStore {
     db: Connection,
     lock_path: PathBuf,
-    secrets: Box<dyn Secrets>,
+    // Secret identifiers are random and never reused. A durable cleanup queue bridges
+    // SQLite transactions and the secret store, which cannot participate in them.
+    secrets: Box<dyn SecretStore>,
     // Passwords this store last read from or wrote to each secret key. Updates
     // that keep the password reuse the key without touching Secret Service, so
     // metadata changes work while the keyring is locked.
@@ -175,7 +135,7 @@ impl PersistentStore {
         Self::open_at(&base.join("onvif-viewer"), Box::new(KeyringSecrets))
     }
 
-    fn open_at(dir: &Path, secrets: Box<dyn Secrets>) -> Result<Self, StorageError> {
+    fn open_at(dir: &Path, secrets: Box<dyn SecretStore>) -> Result<Self, StorageError> {
         Self::create_private_dir(dir)?;
         let lock_path = dir.join("library.lock");
         let lock = Self::lock(&lock_path)?;
@@ -532,12 +492,13 @@ impl SourceStore for PersistentStore {
 
 #[cfg(test)]
 mod tests {
+    use super::PersistentStore;
     use super::{MemoryStore, Source, SourceStore};
-    use super::{PersistentStore, Secrets, StorageError};
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
     };
+    use viewer_core::secrets::{SecretError, SecretStore};
 
     #[derive(Default)]
     struct FakeState {
@@ -551,35 +512,42 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeSecrets(Arc<Mutex<FakeState>>);
 
-    impl Secrets for FakeSecrets {
-        fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
+    impl SecretStore for FakeSecrets {
+        fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
             let mut state = self.0.lock().unwrap();
             state.calls += 1;
             if state.fail_get {
-                return Err(super::secret_error());
+                return Err(secret_error());
             }
             Ok(state.values.get(key).cloned())
         }
 
-        fn set(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
             let mut state = self.0.lock().unwrap();
             state.calls += 1;
             state.values.insert(key.into(), value.into());
             if state.fail_set_after_write {
-                return Err(super::secret_error());
+                return Err(secret_error());
             }
             Ok(())
         }
 
-        fn delete(&self, key: &str) -> Result<(), StorageError> {
+        fn delete(&self, key: &str) -> Result<(), SecretError> {
             let mut state = self.0.lock().unwrap();
             state.calls += 1;
             if state.fail_delete {
-                return Err(super::secret_error());
+                return Err(secret_error());
             }
             state.values.remove(key);
             Ok(())
         }
+    }
+
+    fn secret_error() -> SecretError {
+        std::io::Error::other(
+            "Cannot access the password store. Unlock GNOME Keyring and check that Secret Service is running",
+        )
+        .into()
     }
 
     fn persistent(dir: &std::path::Path, secrets: &FakeSecrets) -> PersistentStore {

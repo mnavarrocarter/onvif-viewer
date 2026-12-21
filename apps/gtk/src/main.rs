@@ -3,6 +3,7 @@ mod capture;
 mod feed;
 mod grid_layout;
 mod grid_playback;
+mod keyring_secrets;
 mod library;
 mod library_store;
 mod ptz;
