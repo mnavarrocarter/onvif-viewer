@@ -1,0 +1,64 @@
+# XcodeGen spec for the macOS app. The .xcodeproj is generated from this file
+# and is not checked in: run `xcodegen generate` (see README.md).
+name: ONVIFViewer
+options:
+  bundleIdPrefix: com.mnavarrocarter
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "0.2.0" # keep in step with Cargo.toml
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    # The Rust build phase runs cargo, which needs the network and writes to the
+    # repository's target directory.
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # Signing belongs to the release workflow (#68).
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+  configs:
+    Debug:
+      ONLY_ACTIVE_ARCH: YES
+    Release:
+      # Universal binary: the Rust build phase builds each arch and joins them.
+      ONLY_ACTIVE_ARCH: NO
+      ARCHS: "arm64 x86_64"
+
+targets:
+  ONVIFViewer:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: ONVIF Viewer
+        CFBundleName: ONVIF Viewer
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: ""
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mnavarrocarter.onvif-viewer
+        PRODUCT_NAME: ONVIF Viewer
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
+        # viewer.h is the checked-in header of crates/ffi.
+        HEADER_SEARCH_PATHS: "\"$(SRCROOT)/../../crates/ffi/include\""
+        # The static library from the build phase below. It does not bundle
+        # system libraries, so link what it needs (see crates/ffi/README.md).
+        LIBRARY_SEARCH_PATHS: "\"$(DERIVED_FILE_DIR)/rust\""
+        OTHER_LDFLAGS: [-lviewer_ffi, -liconv, -framework, CoreFoundation]
+    preBuildScripts:
+      - name: Build viewer-ffi (Rust)
+        script: '"$SRCROOT/scripts/build-rust.sh"'
+        # cargo does its own change detection, so run on every build.
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/rust/libviewer_ffi.a
