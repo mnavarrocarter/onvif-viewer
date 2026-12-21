@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod controller;
+mod media;
 mod ptz;
 mod security;
 mod server;

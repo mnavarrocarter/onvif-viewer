@@ -4,6 +4,12 @@ version.workspace = true
 edition = "2024"
 description = "The LAN web viewer: an HTTP server that streams cameras to browsers over WebRTC"
 
+[features]
+default = ["webrtc"]
+# Live video over WebRTC through GStreamer (`web-media`). It is Linux-only: on other
+# platforms, or without the feature, sessions fail to open and no GStreamer is needed.
+webrtc = ["dep:web-media"]
+
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
@@ -20,4 +26,6 @@ tower-service = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 viewer-core = { path = "../core" }
-web-media = { path = "../web-media" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+web-media = { path = "../web-media", optional = true }
