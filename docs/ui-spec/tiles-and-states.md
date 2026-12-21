@@ -25,7 +25,7 @@ A tile is one camera's preview in the grid. This file also defines the stream st
 **New.** Two additions:
 
 - An **Expand** button (tooltip `Expand`) before the profile menu. It opens the [expanded view](window-and-navigation.md#expanded-view-new) and is the way to expand while the PTZ toggle is on.
-- The profile menu gets a last entry `Open in Window`, which opens a [feed window](feed-window.md) for the camera. Its heading and explanation change to `Camera View Profile` and `Opening the camera shows this profile. Grid tiles always play the lowest resolution.`: the profile applies to both the expanded view and feed windows.
+- The profile menu gets a last entry `Open in Window`, which opens a [feed window](feed-window.md) for the camera. Its heading changes to `Camera View Profile` (the button tooltip to `Camera View Profile` too): the profile applies to both the expanded view and feed windows. The explanation text is unchanged.
 
 The control row MUST remain reachable by keyboard and MUST NOT start or stop playback when merely focused.
 
@@ -72,7 +72,7 @@ A new tile starts **stopped**. Nothing plays until the user presses Play (this s
 | live, reconnecting, connecting | Tile hidden ≥ 10 s and not audible | paused out of view (stream closed) |
 | paused out of view | Tile visible again | connecting |
 | paused out of view | User presses Stop | stopped |
-| live, connecting, reconnecting | Camera edited with a new address, username, password, or lowest-resolution profile (token or size) | connecting (backoff reset, immediately) |
+| live, connecting, reconnecting, paused out of view | Camera edited with a new address, username, password, or lowest-resolution profile (token or size) | connecting (backoff reset, immediately) |
 | any | An expanded view or feed window of this camera opens (first one) | stopped, remembering whether the user wanted playback |
 | stopped | Last open view of the camera closes, and the tile was playing before | connecting |
 
@@ -81,21 +81,21 @@ Notes:
 - **error** is only entered for failures that retrying cannot fix. It turns the tile's play button back to Play and leaves the status text up until the user acts. Pressing Play tries again.
 - **reconnecting** and **paused out of view** keep the user's intent to play, so the button shows Stop.
 - Stopping, pausing, reconnecting and error all drop the picture (the video area is blank apart from the status text) and clear the tile's snapshot ability. A running recording is not affected (see below).
-- Removing a camera, a library reload and closing the window stop the tile and finalize its recording.
+- Removing a camera, showing the Loading page and closing the window stop the tile and finalize its recording.
 
 ### Reconnect timing
 
-Every surface uses the same backoff, shared with the core:
+Every surface uses the same backoff (today in the GTK app; see [README](README.md#conventions)):
 
 - First delay 1 s; each further failure doubles it (1, 2, 4, 8, 16, 32, then 60 s).
-- Maximum 60 s.
+- The base delay is capped at 60 s; the ±20 % jitter is applied after the cap, so a delay can reach 72 s.
 - Each delay is randomised by up to ±20 % so many cameras do not reconnect together.
 - The sequence restarts from 1 s after the stream played for at least 30 s before failing, when the user presses Play or Retry, and when the camera's connection details or profile change.
 - The status text shows the delay rounded to whole seconds, at least 1: `Reconnecting in 3 s…`. The text is set when the delay starts and is not required to count down.
 
 ### Paused out of view
 
-A playing tile that stays out of view for 10 s and is not audible (muted, or volume 0) closes its stream and shows `Paused while out of view`. An audible tile never pauses. When it becomes visible again it reconnects with a fresh backoff. Out of view means: the tile is scrolled out of the visible grid area, the window is minimized or suspended by the compositor, or (New) the grid is not on screen because the expanded view is showing. A tile whose position cannot be measured counts as in view. Feed windows and the expanded view never pause.
+A playing tile that stays out of view for 10 s and is not audible (muted, or volume 0) closes its stream and shows `Paused while out of view`. An audible tile never pauses. When it becomes visible again it reconnects at once; the backoff is not reset by pausing or resuming. Out of view means: the tile is scrolled out of the visible grid area, the window is minimized or suspended by the compositor, or (New) the grid is not on screen because the expanded view is showing. A tile whose position cannot be measured counts as in view. Feed windows and the expanded view never pause.
 
 ## Audio
 
@@ -106,8 +106,8 @@ Mute and volume are per surface and are not persisted. A tile starts muted at vo
 - The Snapshot button is enabled only while the surface is **live** and no snapshot is being encoded.
 - It saves the current decoded frame as a JPEG at the stream's own resolution. This is the whole frame, never the zoomed part (see [digital zoom](ptz-and-digital-zoom.md#zoom-and-capture)). It may reflect buffering delay.
 - A save dialog suggests a filename built from the camera name (made safe for filenames) and the local date and time.
-- A pending snapshot is cancelled when the stream stops, reconnects or the surface closes.
-- Failures show a dialog titled `Could not capture snapshot` with the reason.
+- A pending snapshot (encoding, or its save dialog open) is cancelled when the stream stops, reconnects or the surface closes. Feed windows do this today; tiles today cancel only on close (**New**: tiles cancel on stop and reconnect too).
+- The save dialog is titled `Save Snapshot`. Encoding failures show a dialog titled `Could not capture snapshot`; write failures and a dismissed destination show `Could not save snapshot`, each with the reason.
 
 ## Recording
 
@@ -118,15 +118,17 @@ Recording remuxes the stream to a `.mkv` without re-encoding. Each surface recor
 | idle | record (circle) | `Start Recording` | only while the surface is live |
 | choosing | record | `Start Recording` | no, while the save dialog is open |
 | starting | record | `Starting Recording…` | no |
-| recording | stop, tinted red | `Stop Recording` | yes |
+| recording | stop | `Stop Recording` | yes |
 | saving | stop | `Saving Recording…` | no |
+
+The button is tinted red in starting, recording and saving.
 
 - Pressing the button while idle opens a save dialog titled `Save Recording`, confirm label `Start Recording`, cancel label `Cancel`. The destination is chosen for each clip and is never stored with the camera.
 - The destination is validated before recording starts. A bad destination, a missing stream or a start failure shows a dialog titled `Could not record camera feed` with the reason.
 - starting becomes recording when the recorder reports its first data. A failure at any time ends the recording and shows the same dialog.
 - Pressing Stop moves to saving until the file is finalized, then idle.
 - **A recording is independent of the picture.** It continues when the tile is stopped, paused, or has its stream closed because an expanded view or feed window opened. It ends when the surface closes (tile removed, library reload, expanded view left, feed window closed, window closed) or on failure. On surface close the recording is stopped and finalized in the background; a failure is reported over the window the surface belonged to (the main window for a feed window).
-- The app MUST NOT quit while a recording is saving without warning the user that the file would be lost. Frontends SHOULD keep the process alive until finalization finishes.
+- The process MUST stay alive until every recording being saved is finalized, even after all windows are closed (the GTK app holds the application open). Closing a window does not ask for confirmation.
 - Clips start at the next usable keyframe and have no pre-event buffer.
 
 **New: recording marker.** While a surface is in starting, recording or saving, the surface shows a small red dot beside the camera name (tile, expanded view and feed window), with the accessible label `Recording`. The sidebar row of the camera shows the same dot when any of its surfaces is recording. The record button keeps its red tint while recording, but the dot means a recording is visible even if the button is covered by something else.

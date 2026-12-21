@@ -2,7 +2,7 @@
 
 ## Main window
 
-**Current.** One main window titled `ONVIF Viewer`, default size 900 × 600. A header bar has an **Add Camera** button on the left (visible only when the library has at least one camera, disabled while the library loads or a change is pending) and a main menu button on the right (`LAN Web Viewer` where the build includes it, `About ONVIF Viewer`).
+**Current.** One main window titled `ONVIF Viewer`, default size 900 × 600. A header bar has an **Add Camera** button on the left (visible only when the library has at least one camera, disabled while the library loads) and a main menu button on the right (`LAN Web Viewer` where the build includes it, `About ONVIF Viewer`).
 
 **New.** The header bar also has a sidebar toggle button at its left edge (before Add Camera). While the expanded view is showing, the header title area shows the camera name and the profile subtitle as in the [feed window](feed-window.md#title-bar).
 
@@ -42,14 +42,14 @@ The sidebar is hidden on the Loading and Empty pages and its toggle is disabled 
 
 The status dot maps the tile's state (see [tile states](tiles-and-states.md#states)):
 
-| Tile state | Dot |
+| Tile (or open view) state | Dot |
 | --- | --- |
 | live | green |
 | connecting, reconnecting | amber |
 | error | red |
 | stopped, paused out of view | grey |
 
-A tile showing `Invalid address` or `Password needed` (see [tiles](tiles-and-states.md#tile-title)) shows a red dot. A red recording dot is added while any surface of that camera is recording, starting or saving. A frontend MUST NOT rely on colour alone: each dot has an accessible label (`Live`, `Connecting`, `Reconnecting`, `Error`, `Stopped`, `Recording`).
+A tile showing `Invalid address` or `Password needed` (see [tiles](tiles-and-states.md#tile-title)) shows a red dot. A red recording dot is added while any surface of that camera is recording, starting or saving. While a view (expanded or feed window) of the camera is open its tile is stopped by design, so the dot follows that view's stream state instead (live, connecting, reconnecting, or error when it shows a failure that retrying cannot fix); with several views open the first-opened still-open view counts. A frontend MUST NOT rely on colour alone: each dot has an accessible label (`Live`, `Connecting`, `Reconnecting`, `Error`, `Stopped`, `Recording`).
 
 ### Showing and hiding
 
@@ -57,7 +57,8 @@ A tile showing `Invalid address` or `Password needed` (see [tiles](tiles-and-sta
 - Expanded width is 240, fixed (no drag to resize). The content area takes the rest.
 - Toggle with the header button, with `F9`, and with any extra platform-conventional shortcut the frontend wants (for example `⌃⌘S` on macOS). `F9` MUST work on every platform. The toggle button's tooltip is `Show Sidebar` or `Hide Sidebar` for the action it would do.
 - The first launch shows the sidebar expanded. The choice is remembered between launches as a per-user UI preference stored by the frontend (not in the camera library, and not shared between frontends or machines).
-- **Narrow windows.** When the window is narrower than 640, the sidebar does not push the content: it overlays the left edge of the content area on top of it, and the content area keeps the full window width. In this mode activating a camera row or All Cameras collapses the sidebar again, and clicking the content outside the sidebar or pressing `Esc` collapses it. Crossing the 640 threshold while resizing switches mode without changing whether the sidebar is expanded, except that a sidebar that was expanded in push mode starts a narrow window in overlay mode and expanded.
+- **Narrow windows.** When the window is narrower than 640, the sidebar does not push the content: it overlays the left edge of the content area on top of it, and the content area keeps the full window width. In this mode activating a camera row or All Cameras collapses the sidebar again, and clicking the content outside the sidebar or pressing `Esc` collapses it. Crossing the 640 threshold while resizing switches between pushing and overlay mode without changing whether the sidebar is expanded. A window that starts narrower than 640 starts in overlay mode and collapsed, whatever the saved preference.
+- Auto-collapsing an overlay sidebar is not written to the saved preference. If the window is widened above 640 while the overlay is open, it stays expanded and becomes a pushing sidebar. `F9` does nothing on the Loading and Empty pages and while OS full screen hides the sidebar.
 - When pushing, the grid layout (below) uses the content width, that is the window width minus the sidebar. Showing or hiding the sidebar relayouts the grid at once; running streams are not interrupted by relayout.
 - Collapsing the sidebar while it holds the keyboard focus moves the focus to the content area.
 
@@ -93,14 +94,14 @@ The grid is centred horizontally. Each tile keeps its own camera's aspect ratio 
 
 **Current.** A tile out of view (scrolled away, or the window minimized or suspended) is *hidden*. A playing hidden tile whose sound cannot be heard stops streaming after 10 seconds and shows `Paused while out of view`; it reconnects when it is seen again. See [tiles-and-states.md](tiles-and-states.md#paused-out-of-view). A tile counts as visible when its bounds cannot be measured.
 
-**New.** A tile also counts as hidden while the Expanded page is showing, because the grid is not on screen. The same 10 second grace and audibility rule apply. (A camera's tile stream is already stopped while its expanded view is open; see below.)
+**New.** A tile also counts as hidden while the Expanded page is showing, because the grid is not on screen. The same 10 second grace and audibility rule apply, so an audible tile keeps playing (and its sound keeps playing) behind the expanded view: this is intended. Every tile's PTZ toggle turns off when the Grid page is hidden. (A camera's own tile stream is already stopped while its expanded view is open; see below.)
 
 ### Mouse and keyboard
 
 - **Click** (press and release without moving more than 4) on a tile's video area: open the [expanded view](#expanded-view-new) for that camera. Clicks on the tile's control buttons never open it.
-- **Exception.** While that tile's PTZ toggle is on, a click on its video does nothing: the toggle is used for digital zoom and pan there, and an accidental click must not drop the zoom. Use the Expand button (below) or turn the toggle off first. See [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md#interaction-with-clicks).
-- Each tile is a keyboard focus stop. `Enter` or `Space` on the focused tile does what a click does. Tab order follows the grid order, then the tile's own buttons.
-- Mouse wheel scrolls the grid, except over a tile whose PTZ toggle is on, where it zooms that tile.
+- **Changes from today.** Today the click opens a feed window, also while the PTZ toggle is on. **Exception (New).** While that tile's PTZ toggle is on, a click on its video does nothing: the toggle is used for digital zoom and pan there, and an accidental click must not drop the zoom. Use the Expand button (below) or turn the toggle off first. See [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md#interaction-with-clicks).
+- Each tile is a keyboard focus stop. `Enter` or `Space` on the focused tile does what a click does (so nothing while its PTZ toggle is on; the Expand button still works). Tab order follows the grid order, then the tile's own buttons.
+- Mouse wheel scrolls the grid, except over the video of a tile whose PTZ toggle is on, where it zooms that tile. Over the tile's control row the wheel belongs to the control under the pointer (the volume slider adjusts, other controls scroll the grid).
 
 ## Expanded view (New)
 
@@ -116,13 +117,14 @@ It is a [camera view](feed-window.md): video with the selected profile, status o
 
 ### Rules
 
-1. Only one camera can be expanded at a time. Opening another (through the sidebar) replaces it, as if the first had been left.
-2. **Streams.** Opening the expanded view applies the same rule as opening a feed window: if this is the first open view of the camera (expanded or feed windows), the tile's stream is stopped, the tile remembers whether it was playing, and the tile's play button is disabled. Closing the last open view of the camera restores the tile's play button and resumes the stream if it was playing, unless the camera was removed or the app is shutting down. The expanded view then connects its own stream with the selected profile and starts it immediately, unmuted at full volume, like a feed window.
-3. **Leaving.** Esc, Back, All Cameras in the sidebar, or the camera being removed leaves the expanded view. Leaving stops its stream, stops and finalizes its recording in the background (a failure is reported with the dialog `Could not record camera feed` over the main window), turns its PTZ toggle off (stopping movement), discards unsaved snapshot state and drops its [zoom state](ptz-and-digital-zoom.md#reset).
-4. **Esc order.** `Esc` acts on the first thing that applies: close an open popover, menu or dialog; leave OS full screen; leave the expanded view.
-5. **Camera changes.** If the camera is edited and its address, credentials or profiles changed, the expanded view reconnects like a feed window does after a profile change (see [feed-window.md](feed-window.md#profile-menu-and-profile-changes)). If the camera is removed, the expanded view closes and the Grid page shows.
-6. **Library reload.** A library reload (the Loading page) closes the expanded view.
-7. The main window closing leaves the expanded view as in rule 3 and then shuts the app down as today.
+1. Only one camera can be expanded at a time. Opening another (through the sidebar) replaces it, as if the first had been left (including the recording confirmation).
+2. **Order.** When switching from one view to another (sidebar row, Open in New Window), the new view is opened *before* the old one is closed, so a camera that still has an open view never has its tile resume and stop again. The old camera's tile resumes only after its last view closes.
+3. **Streams.** Opening the expanded view applies the same rule as opening a feed window: if this is the first open view of the camera (expanded or feed windows), the tile's stream is stopped, the tile remembers whether it was playing, and the tile's play button is disabled. Closing the last open view of the camera restores the tile's play button and resumes the stream if it was playing, unless the camera was removed or the app is shutting down. The expanded view then connects its own stream with the selected profile and starts it immediately, unmuted at full volume, like a feed window.
+4. **Leaving.** Esc, Back, All Cameras in the sidebar, or the camera being removed leaves the expanded view. While the expanded view is recording, leaving by Esc, Back, All Cameras, a sidebar camera row or Open in New Window first asks for confirmation: a dialog titled `Stop recording?` with the text `Leaving stops the recording and saves the file.` and buttons `Stop Recording and Leave` and `Cancel`. Cancel stays. The camera being removed and the window closing do not ask. Leaving stops its stream, stops and finalizes its recording in the background (a failure is reported with the dialog `Could not record camera feed` over the main window), turns its PTZ toggle off (stopping movement), discards unsaved snapshot state and drops its [zoom state](ptz-and-digital-zoom.md#reset).
+5. **Esc order.** `Esc` acts on the first thing that applies: close an open popover, menu or dialog; collapse an overlay sidebar; leave OS full screen; leave the expanded view. On the Grid page, in a feed window and anywhere else `Esc` closes only popovers, menus and dialogs. Leaving the expanded view by any other means (camera removed, reload, window close) also leaves OS full screen.
+6. **Camera changes.** After any saved change to the camera (including a rename), the expanded view switches like a feed window does (see [feed-window.md](feed-window.md#profile-menu-and-profile-changes)). If the camera is removed, the expanded view closes and the Grid page shows, or the Empty page when it was the last camera.
+7. **Library reload.** Showing the Loading page closes the expanded view. A reload after a failed change shows no Loading page: the expanded view stays open if its camera still exists (and switches if the camera differs, per rule 6) and closes if the camera is gone.
+8. The main window closing leaves the expanded view as in rule 3 and then shuts the app down as today.
 
 ### Changes from today
 
@@ -135,7 +137,7 @@ Today clicking a tile opens a **feed window** and the grid stays on screen. With
 | `F9` | Main window | Toggle the sidebar (New) |
 | `F11` | Main window, Expanded page | Toggle OS full screen (New) |
 | `Esc` | Main window | See Esc order above (New) |
-| `Enter`, `Space` | Focused tile or sidebar row | Open or switch the expanded view (New) |
+| `Enter`, `Space` | Focused tile (toggle off) or sidebar row | Open or switch the expanded view (New) |
 | Arrow keys | Surface with its PTZ toggle on | Pan and tilt the camera. See [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md) |
 | `+`, `=`, `-`, `0` | Surface with its PTZ toggle on | Digital zoom in, out, reset (New) |
 

@@ -16,11 +16,11 @@ It is part of the migration tracked in [#47](https://github.com/mnavarrocarter/o
 ## Conventions
 
 - **MUST**, **SHOULD** and **MAY** have their RFC 2119 meaning. A frontend that breaks a MUST is wrong; a SHOULD needs a documented reason to skip.
-- Text marked **Current** describes what the GTK app (`apps/gtk`) does today. Every frontend MUST match it, including the GTK app after the redesign, unless a **New** item replaces it.
+- Text with no label describes current behaviour, like text marked **Current**. Text marked **Current** describes what the GTK app (`apps/gtk`) does today. Every frontend MUST match it, including the GTK app after the redesign, unless a **New** item replaces it.
 - Text marked **New** is target behaviour that does not exist yet (sidebar, expanded view, digital zoom, a few state additions). Where a New item changes Current behaviour, it says so under **Changes from today**.
 - Strings in `code font` are the exact status and tooltip texts the GTK app uses today. Native apps MUST use the same wording for status text (translations aside) so support and documentation stay uniform. Icon and tooltip wording for new controls is given where it matters.
 - Sizes are in logical pixels (points on macOS, device-independent pixels on Windows, GTK logical pixels on Linux).
-- "The core" means the shared Rust crates. Frontends MUST NOT reimplement what the core provides (ONVIF calls, RTSP, reconnect timing inputs, recording remux). They own presentation, input handling and the per-view state defined here.
+- "The core" means the shared Rust crates. Frontends MUST NOT reimplement what the core provides (ONVIF calls, RTSP, recording remux). They own presentation, input handling and the per-view state defined here. Several rules below (reconnect backoff, PTZ lease and renewal, the hidden-tile grace period, grid layout math) are specified here as exact behaviour but today live in the GTK app, not in the shared crates. Until they move into the core, every frontend MUST reproduce them exactly as written.
 
 ## Vocabulary
 
@@ -35,6 +35,22 @@ It is part of the migration tracked in [#47](https://github.com/mnavarrocarter/o
 | Surface | A tile, the expanded view or a feed window. Each surface has its own stream, mute/volume, snapshot, recording, PTZ toggle and zoom state. |
 | Selected profile | The profile saved with the camera (`selected_profile`). A camera view plays it while the camera still offers it, else the first profile that describes its video (codec or size), else the first profile. |
 | PTZ toggle | The per-surface toggle that turns on arrow-key pan/tilt and digital zoom. See [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md). |
+
+## Summary of changes from today
+
+Every New item that replaces current GTK behaviour, in one place:
+
+| Today | With this spec |
+| --- | --- |
+| Clicking a tile opens a feed window (even while its PTZ toggle is on) | Clicking opens the in-window expanded view; with the PTZ toggle on, a click does nothing. A feed window opens via `Open in New Window` / `Open in Window` |
+| Header: Add Camera and menu only; no sidebar | Sidebar toggle in the header, sidebar with All Cameras and one row per camera, `F9` |
+| The PTZ toggle is disabled for cameras without pan/tilt, after a refused move and while the link reconnects, and turns off on those events | The toggle stays enabled; only arrow-key capture is withheld in those states; the events no longer turn it off |
+| No digital zoom | Wheel, `+`, `-`, `0`, drag and pinch zoom the picture while the PTZ toggle is on |
+| Profile menu heading `Camera Window Profile` only | Adds `Open in Window`; the profile applies to the expanded view and feed windows; tiles get an `Expand` button |
+| Tile snapshots are not cancelled when the stream stops | They are cancelled like in feed windows |
+| Recording is shown only by the record button | A red recording dot is also shown beside the name and in the sidebar row |
+| Tiles count as in view whenever the grid exists | Tiles count as hidden while the expanded view covers the grid |
+| Leaving a view while recording finalizes silently | Leaving the expanded view while recording asks for confirmation |
 
 ## What is out of scope
 

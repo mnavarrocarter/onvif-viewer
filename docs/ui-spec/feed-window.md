@@ -11,7 +11,7 @@ A **feed window** is a separate, non-modal window showing one camera. The expand
 - It connects to the camera as soon as it opens. It plays the camera's selected profile and starts unmuted at full volume.
 - While at least one expanded view or feed window of a camera is open, the camera's tile does not stream and its Play button is disabled. When the last one closes the tile resumes if it was playing before they opened. See [stream rules](window-and-navigation.md#rules).
 - Closing the window stops its stream, finalizes its recording in the background, stops pan/tilt and drops the window's zoom state.
-- Removing the camera, a library reload, or closing the main window closes its feed windows.
+- Removing the camera or closing the main window closes its feed windows. The Loading page (startup or Retry) only shows while no view is open. A reload after a failed change is silent: views of cameras that still exist stay open and switch if the camera differs; views of removed cameras close.
 
 **New.** Feed windows are opened from the expanded view's **Open in New Window** and the tile's `Open in Window` menu item (a plain click on a tile now opens the expanded view). Opening a feed window while the camera is expanded leaves the expanded view first.
 
@@ -44,7 +44,7 @@ An always-visible control row along the bottom of the video, left to right:
 | Snapshot | `Take Snapshot` | As on tiles. |
 | Record | as on tiles | As on tiles; records the surface's stream. |
 | Profile menu | `Select Profile` | Popover with one row per profile, a `✓` on the playing one, or `No profiles available`. |
-| Zoom indicator | `Reset Zoom` | New. See [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md#zoom-indicator). Shown only while zoomed. |
+| (Zoom indicator) | `Reset Zoom` | New. Not in the toolbar: a badge at the top right of the video. See [ptz-and-digital-zoom.md](ptz-and-digital-zoom.md#zoom-indicator). Shown only while zoomed. |
 
 The expanded view adds Full Screen, Open in New Window and Back as described in [window-and-navigation.md](window-and-navigation.md#what-it-shows).
 
@@ -57,7 +57,7 @@ There is no Play/Stop button: closing the window is how a feed window stops.
 - A switching view does the following, in this order: turn PTZ off and stop movement, cancel any pending snapshot, close the stream, reset backoff, clear the picture, [reset zoom](ptz-and-digital-zoom.md#reset), update the title and the subtitle, re-check pan/tilt support for the new profile, and show `Connecting to camera…`. An active recording is **not** affected: it has its own connection to the camera, keeps the profile and credentials it started with, and continues until the user stops it or it fails.
 - The tile's lowest-resolution stream is unaffected by profile choice.
 
-The same switch happens when the camera is edited so that its address, credentials or profile list changed.
+The same switch happens after **any** saved change to the camera, even a rename: the GTK app re-applies the saved camera to every open view (so zoom resets and the PTZ toggle turns off). Frontends MUST do the same until a later spec revision narrows it.
 
 ## Status overlay
 
