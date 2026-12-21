@@ -9,6 +9,7 @@ use adw::ApplicationWindow;
 use adw::prelude::*;
 use adw::{glib, gtk};
 
+use crate::full_screen::{self, WindowMode, library_page, tile_hidden};
 use crate::grid_layout::{GRID_MARGIN, grid_layout, source_ratio};
 use crate::library_store::{
     Answer, LibraryStore, Reply, StoreRequest, StoreResult, await_store, failed_operation,
@@ -40,6 +41,18 @@ fn same_source(a: &Source, b: &Source) -> bool {
         })
 }
 
+/// Whether the keyboard focus is in a popover, which handles its own keys.
+fn focus_in_popover(window: &ApplicationWindow) -> bool {
+    let mut focus = gtk::prelude::RootExt::focus(window);
+    while let Some(widget) = focus {
+        if widget.is::<gtk::Popover>() {
+            return true;
+        }
+        focus = widget.parent();
+    }
+    false
+}
+
 pub(crate) struct Tile {
     source: RefCell<Source>,
     ptz: Rc<ptz::PtzControl>,
@@ -65,8 +78,18 @@ impl Tile {
     }
 }
 
+/// The camera shown full screen in the main window.
+pub(crate) struct FullScreen {
+    id: u64,
+    view: feed::View,
+    mode: WindowMode,
+    /// Gives the camera's tile back what it gave up for the view.
+    restore: Rc<dyn Fn()>,
+}
+
 pub(crate) struct Library {
     pub(crate) window: glib::WeakRef<ApplicationWindow>,
+    pub(crate) layout: adw::ToolbarView,
     pub(crate) stack: gtk::Stack,
     pub(crate) grid: gtk::FlowBox,
     pub(crate) grid_wrapper: gtk::Box,
@@ -81,6 +104,9 @@ pub(crate) struct Library {
     pub(crate) sources: RefCell<Vec<Source>>,
     pub(crate) feeds: RefCell<HashMap<u64, Vec<glib::WeakRef<adw::Window>>>>,
     pub(crate) tiles: RefCell<HashMap<u64, Rc<Tile>>>,
+    pub(crate) full_screen: RefCell<Option<FullScreen>>,
+    /// The window was asked to leave full screen and has not yet.
+    pub(crate) unfullscreen_pending: Cell<bool>,
     pub(crate) shutting_down: Cell<bool>,
     pub(crate) next_id: Cell<Option<u64>>,
     pub(crate) load_status: gtk::Label,
@@ -93,6 +119,13 @@ impl Library {
         for tile in self.tiles.borrow().values() {
             tile.ptz.deactivate();
         }
+        if let Some(full_screen) = &*self.full_screen.borrow() {
+            full_screen.view.deactivate_ptz();
+        }
+    }
+
+    pub(crate) fn in_full_screen(&self) -> bool {
+        self.full_screen.borrow().is_some()
     }
 
     /// Tells every tile whether it can be seen: it is out of view while the
@@ -115,6 +148,7 @@ impl Library {
             minimized || suspended
         });
         let (width, height) = (self.scroll.width() as f32, self.scroll.height() as f32);
+        let full_screen = self.in_full_screen();
         for tile in self.tiles.borrow().values() {
             let in_view = !tile.widget.is_mapped()
                 || tile
@@ -126,16 +160,27 @@ impl Library {
                             && bounds.x() + bounds.width() > 0.0
                             && bounds.y() + bounds.height() > 0.0
                     });
-            tile.playback.set_hidden(window_hidden || !in_view);
+            tile.playback
+                .set_hidden(tile_hidden(window_hidden, full_screen, in_view));
         }
     }
 
     /// Arrow keys steer the tile whose pan/tilt control is on, while the
     /// grid has the keyboard focus. Returns whether a tile took the key.
-    pub(crate) fn handle_key_press(&self, key: gtk::gdk::Key) -> bool {
+    pub(crate) fn handle_key_press(self: &Rc<Self>, key: gtk::gdk::Key) -> bool {
         let Some(window) = self.window.upgrade() else {
             return false;
         };
+        if let Some(full_screen) = &*self.full_screen.borrow() {
+            if !window.is_active() || focus_in_popover(&window) {
+                return false;
+            }
+            if key == gtk::gdk::Key::Escape {
+                self.request_leave_full_screen();
+                return true;
+            }
+            return full_screen.view.handle_key(key, true);
+        }
         window.is_active()
             && self.grid_has_key_focus(&window)
             && self
@@ -146,6 +191,9 @@ impl Library {
     }
 
     pub(crate) fn handle_key_release(&self, key: gtk::gdk::Key) {
+        if let Some(full_screen) = &*self.full_screen.borrow() {
+            full_screen.view.handle_key(key, false);
+        }
         for tile in self.tiles.borrow().values() {
             tile.ptz.handle_key(key, false);
         }
@@ -172,6 +220,9 @@ impl Library {
             tile.resume.set(false);
             tile.playback.close();
         }
+        if let Some(full_screen) = self.full_screen.borrow_mut().take() {
+            full_screen.view.close();
+        }
         // Close camera windows explicitly instead of relying on
         // destroy-with-parent, so each one hands its recording over to be
         // finalized before the application can quit.
@@ -188,11 +239,11 @@ impl Library {
     }
 
     pub(crate) fn grid_has_key_focus(&self, window: &ApplicationWindow) -> bool {
+        if focus_in_popover(window) {
+            return false;
+        }
         let mut focus = gtk::prelude::RootExt::focus(window);
         while let Some(widget) = focus {
-            if widget.is::<gtk::Popover>() {
-                return false;
-            }
             if widget == *self.grid.upcast_ref::<gtk::Widget>() {
                 return true;
             }
@@ -254,11 +305,10 @@ impl Library {
         if let Some(button) = self.header_add.upgrade() {
             button.set_visible(!sources.is_empty());
         }
-        self.stack.set_visible_child_name(if sources.is_empty() {
-            "empty"
-        } else {
-            "sources"
-        });
+        if !self.in_full_screen() {
+            self.stack
+                .set_visible_child_name(library_page(sources.is_empty()));
+        }
         for source in sources {
             let existing = self.tiles.borrow().get(&source.id).cloned();
             let tile = if let Some(tile) = existing {
@@ -390,6 +440,10 @@ impl Library {
         menu.set_margin_top(6);
         menu.set_margin_start(6);
         menu.set_margin_end(6);
+        let new_window = gtk::Button::with_label("Open in New Window");
+        new_window.add_css_class("flat");
+        menu.append(&new_window);
+        menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         menu.append(&heading);
         menu.append(&explanation);
         menu.append(&choices);
@@ -451,6 +505,17 @@ impl Library {
         volume.connect_value_changed(move |volume| playback.set_volume(volume.value()));
         let weak = Rc::downgrade(self);
         let weak_tile = Rc::downgrade(&tile);
+        let weak_popover = popover.downgrade();
+        new_window.connect_clicked(move |_| {
+            if let Some(popover) = weak_popover.upgrade() {
+                popover.popdown();
+            }
+            if let (Some(library), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) {
+                library.open_feed(&tile);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let weak_tile = Rc::downgrade(&tile);
         configure.connect_clicked(move |_| {
             let (Some(library), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) else {
                 return;
@@ -480,7 +545,7 @@ impl Library {
             let (Some(library), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) else {
                 return;
             };
-            library.open_feed(&tile);
+            library.open_full_screen(&tile);
         });
         video.add_controller(gesture);
         tile
@@ -544,25 +609,10 @@ impl Library {
         }
     }
 
-    fn open_feed(self: &Rc<Self>, tile: &Rc<Tile>) {
-        let Some(parent) = self.window.upgrade() else {
-            return;
-        };
-        if self.shutting_down.get() {
-            return;
-        }
-        self.deactivate_ptz();
-        if tile.open_feeds.get() == 0 {
-            tile.resume.set(tile.playback.is_playing());
-            tile.playback.stop();
-            tile.update_play_button();
-            tile.play.set_sensitive(false);
-        }
-        tile.open_feeds.set(tile.open_feeds.get() + 1);
-        let camera = tile.source.borrow().clone();
+    /// Saves the profile a camera view picked as the camera's selected one.
+    fn profile_saver(self: &Rc<Self>, id: u64) -> impl Fn(String) + 'static {
         let weak = Rc::downgrade(self);
-        let id = camera.id;
-        let feed = feed::open(&parent, camera.clone(), move |token: String| {
+        move |token: String| {
             let Some(library) = weak.upgrade() else {
                 return;
             };
@@ -586,12 +636,26 @@ impl Library {
                     library.toasts.add_toast(adw::Toast::new(&error));
                 }
             });
-        });
-        let id = camera.id;
+        }
+    }
+
+    /// Stops a tile's stream while a view of its camera is open, so the
+    /// camera is not streamed twice. The returned function, called once the
+    /// view is gone, gives the tile back.
+    fn hold_tile(self: &Rc<Self>, tile: &Rc<Tile>) -> Rc<dyn Fn()> {
+        self.deactivate_ptz();
+        if tile.open_feeds.get() == 0 {
+            tile.resume.set(tile.playback.is_playing());
+            tile.playback.stop();
+            tile.update_play_button();
+            tile.play.set_sensitive(false);
+        }
+        tile.open_feeds.set(tile.open_feeds.get() + 1);
+        let id = tile.source.borrow().id;
         let weak = Rc::downgrade(self);
         let weak_tile = Rc::downgrade(tile);
         let closed = Cell::new(false);
-        let restore = Rc::new(move || {
+        Rc::new(move || {
             if closed.replace(true) {
                 return;
             }
@@ -611,7 +675,19 @@ impl Library {
                     tile.update_play_button();
                 }
             }
-        });
+        })
+    }
+
+    fn open_feed(self: &Rc<Self>, tile: &Rc<Tile>) {
+        let Some(parent) = self.window.upgrade() else {
+            return;
+        };
+        if self.shutting_down.get() {
+            return;
+        }
+        let restore = self.hold_tile(tile);
+        let camera = tile.source.borrow().clone();
+        let feed = feed::open(&parent, camera.clone(), self.profile_saver(camera.id));
         let on_close = Rc::clone(&restore);
         feed.connect_close_request(move |_| {
             on_close();
@@ -622,6 +698,90 @@ impl Library {
         let windows = feeds.entry(camera.id).or_default();
         windows.retain(|window| window.upgrade().is_some());
         windows.push(feed.downgrade());
+    }
+
+    /// Shows a tile's camera full screen in the main window, in place of the
+    /// grid, and puts the window in full screen.
+    fn open_full_screen(self: &Rc<Self>, tile: &Rc<Tile>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.shutting_down.get() || self.in_full_screen() {
+            return;
+        }
+        let restore = self.hold_tile(tile);
+        let camera = tile.source.borrow().clone();
+        let id = camera.id;
+        let weak = Rc::downgrade(self);
+        let view = feed::embed(&window, camera, self.profile_saver(id), move || {
+            if let Some(library) = weak.upgrade() {
+                library.request_leave_full_screen();
+            }
+        });
+        self.stack.add_named(view.widget(), Some(full_screen::PAGE));
+        self.stack.set_visible_child_name(full_screen::PAGE);
+        self.layout.set_reveal_top_bars(false);
+        *self.full_screen.borrow_mut() = Some(FullScreen {
+            id,
+            view,
+            mode: WindowMode::new(window.is_fullscreen() && !self.unfullscreen_pending.get()),
+            restore,
+        });
+        self.update_visibility();
+        window.fullscreen();
+    }
+
+    /// Leaves full screen once the event that asked has finished, since
+    /// leaving removes the widget that may be handling it.
+    fn request_leave_full_screen(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(library) = weak.upgrade() {
+                library.leave_full_screen();
+            }
+        });
+    }
+
+    /// Takes the full screen view away and shows the grid again.
+    pub(crate) fn leave_full_screen(self: &Rc<Self>) {
+        let Some(full_screen) = self.full_screen.borrow_mut().take() else {
+            return;
+        };
+        full_screen.view.close();
+        let page = library_page(self.sources.borrow().is_empty());
+        self.stack.set_visible_child_name(page);
+        self.stack.remove(full_screen.view.widget());
+        // The grid takes the keyboard back, for pan/tilt keys.
+        self.grid.grab_focus();
+        self.layout.set_reveal_top_bars(true);
+        (full_screen.restore)();
+        if let Some(window) = self.window.upgrade()
+            && full_screen.mode.restore_window()
+        {
+            self.unfullscreen_pending.set(true);
+            window.unfullscreen();
+        }
+        self.update_visibility();
+        self.queue_grid_layout();
+    }
+
+    /// Follows the window going in or out of full screen: the view closes
+    /// when the user takes the window out of it some other way.
+    pub(crate) fn window_full_screen_changed(self: &Rc<Self>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if !window.is_fullscreen() {
+            self.unfullscreen_pending.set(false);
+        }
+        let leave = self
+            .full_screen
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|full_screen| full_screen.mode.window_changed(window.is_fullscreen()));
+        if leave {
+            self.leave_full_screen();
+        }
     }
 
     fn apply_loaded(self: &Rc<Self>, sources: Vec<Source>) {
@@ -635,6 +795,31 @@ impl Library {
             (Some(current), Some(loaded)) => Some(current.max(loaded)),
             _ => None,
         });
+        {
+            let previous = self.sources.borrow();
+            let full_screen_id = self.full_screen.borrow().as_ref().map(|view| view.id);
+            if let Some(id) = full_screen_id {
+                match sources.iter().find(|source| source.id == id) {
+                    None => {
+                        if let Some(tile) = self.tiles.borrow().get(&id) {
+                            tile.resume.set(false);
+                        }
+                        drop(previous);
+                        self.leave_full_screen();
+                    }
+                    Some(source) => {
+                        if previous
+                            .iter()
+                            .find(|old| old.id == id)
+                            .is_none_or(|old| !same_source(old, source))
+                            && let Some(view) = &*self.full_screen.borrow()
+                        {
+                            view.view.change_source(source.clone());
+                        }
+                    }
+                }
+            }
+        }
         {
             let previous = self.sources.borrow();
             self.feeds.borrow_mut().retain(|id, windows| {
@@ -682,6 +867,10 @@ impl Library {
             return;
         }
         // Nothing may keep streaming or recording behind the loading page.
+        for tile in self.tiles.borrow().values() {
+            tile.resume.set(false);
+        }
+        self.leave_full_screen();
         let tiles: Vec<_> = self
             .tiles
             .borrow_mut()
@@ -766,6 +955,11 @@ impl Library {
                 {
                     *current = saved.clone();
                 }
+                if let Some(view) = &*library.full_screen.borrow()
+                    && view.id == saved.id
+                {
+                    view.view.change_source(saved.clone());
+                }
                 if let Some(windows) = library.feeds.borrow_mut().get_mut(&saved.id) {
                     windows.retain(|window| {
                         if let Some(window) = window.upgrade() {
@@ -796,6 +990,14 @@ impl Library {
                     .retain(|source| source.id != id);
                 if let Some(tile) = library.tiles.borrow().get(&id) {
                     tile.resume.set(false);
+                }
+                if library
+                    .full_screen
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|view| view.id == id)
+                {
+                    library.leave_full_screen();
                 }
                 if let Some(windows) = library.feeds.borrow_mut().remove(&id) {
                     for window in windows {

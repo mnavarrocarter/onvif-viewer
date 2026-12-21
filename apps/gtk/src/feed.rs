@@ -35,7 +35,8 @@ struct Ui {
     retry: gtk::Button,
     drop_indicator: gtk::Label,
     picture: gtk::Picture,
-    window: glib::WeakRef<adw::Window>,
+    /// The window a recording reports a failure over once the view is gone.
+    report_to: glib::WeakRef<gtk::Window>,
     capture: Rc<Capture>,
     ptz: Rc<PtzControl>,
     mute: gtk::ToggleButton,
@@ -96,14 +97,9 @@ impl Ui {
 
     fn close(&self) {
         self.ptz.shutdown();
-        // The camera window is going away, so a recording reports a failure
-        // over the window it was opened from.
-        self.capture.close(
-            self.window
-                .upgrade()
-                .and_then(|window| window.transient_for())
-                .map(|window| window.downgrade()),
-        );
+        // The view is going away, so a recording reports a failure over the
+        // window it was opened from.
+        self.capture.close(Some(self.report_to.clone()));
         let mut state = self.state.borrow_mut();
         state.closed = true;
         state.connecting = None;
@@ -285,6 +281,40 @@ impl Ui {
     }
 }
 
+impl Ui {
+    /// Reconnects to the camera with a changed source, such as a new profile.
+    fn change_source(self: &Rc<Self>, source: Source) {
+        self.ptz.deactivate();
+        self.capture.cancel_snapshot();
+        {
+            let mut state = self.state.borrow_mut();
+            if state.closed {
+                return;
+            }
+            state.connecting = None;
+            stop_player(&mut state);
+            state.retry_at = None;
+            state.backoff.reset();
+        }
+        self.drop_indicator.set_visible(false);
+        self.picture.set_paintable(gtk::gdk::Paintable::NONE);
+        self.capture.set_stream(None);
+        self.capture.set_camera(&source);
+        let profile = stream::window_profile(&source.profiles, source.selected_profile.as_deref());
+        self.title.set_title(&source.name);
+        self.title.set_subtitle(&subtitle(
+            &source.model,
+            profile.map_or("", |profile| &profile.name),
+        ));
+        let token = profile.map(|profile| profile.token.clone());
+        *self.source.borrow_mut() = source.clone();
+        self.ptz.configure(source, token);
+        self.update_profiles();
+        self.status.set_visible(true);
+        self.connect_camera();
+    }
+}
+
 fn subtitle(model: &str, profile: &str) -> String {
     [model, profile]
         .into_iter()
@@ -326,28 +356,37 @@ fn initial_video_size(width: Option<u32>, height: Option<u32>) -> (i32, i32) {
     }
 }
 
-pub fn open(
-    parent: &adw::ApplicationWindow,
+/// A camera's stream and its controls, not yet in a window.
+struct Parts {
+    ui: Rc<Ui>,
+    /// The video with its status and overlay controls.
+    content: gtk::Overlay,
+    title: adw::WindowTitle,
+    drop_indicator: gtk::Label,
+    /// The width and height of the profile the view opens with.
+    size: Option<(Option<u32>, Option<u32>)>,
+}
+
+/// Builds the stream view for `source`. Dialogs open over the window `dialogs`
+/// holds, which the caller sets once it has one; a recording that outlives
+/// the view reports a failure over `report_to`.
+fn build(
+    dialogs: &Rc<glib::WeakRef<gtk::Window>>,
+    report_to: glib::WeakRef<gtk::Window>,
     source: Source,
     on_select: impl Fn(String) + 'static,
-) -> adw::Window {
+) -> Parts {
     let profile = stream::window_profile(&source.profiles, source.selected_profile.as_deref());
-    let (video_width, video_height) = initial_video_size(
-        profile.and_then(|profile| profile.width),
-        profile.and_then(|profile| profile.height),
-    );
+    let size = profile.map(|profile| (profile.width, profile.height));
     let title = adw::WindowTitle::new(
         &source.name,
         &subtitle(&source.model, profile.map_or("", |profile| &profile.name)),
     );
-    let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&title));
     let drop_indicator = gtk::Label::new(None);
     drop_indicator.set_visible(false);
     drop_indicator.set_tooltip_text(Some(
         "RTP packets reported dropped by the jitter buffer; this does not measure camera delay.",
     ));
-    header.pack_end(&drop_indicator);
     let picture = gtk::Picture::new();
     picture.set_can_shrink(true);
     picture.set_keep_aspect_ratio(true);
@@ -370,8 +409,6 @@ pub fn open(
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&picture));
     overlay.add_overlay(&status_box);
-    let layout = adw::ToolbarView::new();
-    layout.add_top_bar(&header);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     toolbar.add_css_class("grid-controls");
     toolbar.set_halign(gtk::Align::Fill);
@@ -408,48 +445,36 @@ pub fn open(
     profiles.add_css_class("circular");
     toolbar.append(&profiles);
     overlay.add_overlay(&toolbar);
-    layout.set_content(Some(&overlay));
-    let window = adw::Window::builder()
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .modal(false)
-        .title(&source.name)
-        .default_width(video_width)
-        .default_height(video_height)
-        .content(&layout)
-        .build();
-    let (_, header_height, _, _) = header.measure(gtk::Orientation::Vertical, video_width);
-    window.set_default_size(video_width, video_height + header_height);
     let token = profile.map(|profile| profile.token.clone());
-    let window_weak = window.downgrade();
-    let capture = Capture::new(&source, move || {
-        window_weak
-            .upgrade()
-            .map(|window| window.upcast::<gtk::Window>())
+    let capture = Capture::new(&source, {
+        let dialogs = Rc::clone(dialogs);
+        move || dialogs.upgrade()
     });
     toolbar.append(capture.snapshot_button());
     toolbar.append(capture.record_button());
-    let window_weak = window.downgrade();
-    let ptz = PtzControl::new(source.clone(), token, move |error| {
-        if let Some(window) = window_weak.upgrade() {
-            let dialog = adw::MessageDialog::new(
-                Some(&window),
-                Some("Could not control camera"),
-                Some(&error),
-            );
-            dialog.add_response("close", "Close");
-            dialog.present();
+    let ptz = PtzControl::new(source.clone(), token, {
+        let dialogs = Rc::clone(dialogs);
+        move |error| {
+            if let Some(window) = dialogs.upgrade() {
+                let dialog = adw::MessageDialog::new(
+                    Some(&window),
+                    Some("Could not control camera"),
+                    Some(&error),
+                );
+                dialog.add_response("close", "Close");
+                dialog.present();
+            }
         }
     });
     toolbar.insert_child_after(&ptz.button(), Some(&volume));
     let ui = Rc::new(Ui {
         source: RefCell::new(source),
-        title,
+        title: title.clone(),
         status,
         retry: retry.clone(),
-        drop_indicator,
+        drop_indicator: drop_indicator.clone(),
         picture,
-        window: window.downgrade(),
+        report_to,
         capture,
         ptz,
         mute: mute.clone(),
@@ -460,34 +485,6 @@ pub fn open(
         state: RefCell::new(State::default()),
     });
     ui.update_profiles();
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak = Rc::downgrade(&ui);
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if weak
-            .upgrade()
-            .is_some_and(|ui| ui.ptz.handle_key(key, true))
-        {
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    let weak = Rc::downgrade(&ui);
-    keys.connect_key_released(move |_, key, _, _| {
-        if let Some(ui) = weak.upgrade() {
-            ui.ptz.handle_key(key, false);
-        }
-    });
-    window.add_controller(keys);
-    let weak = Rc::downgrade(&ui);
-    window.connect_is_active_notify(move |window| {
-        if !window.is_active()
-            && let Some(ui) = weak.upgrade()
-        {
-            ui.ptz.deactivate();
-        }
-    });
     let weak = Rc::downgrade(&ui);
     mute.connect_toggled(move |button| {
         let muted = button.is_active();
@@ -518,6 +515,92 @@ pub fn open(
             ui.retry_now();
         }
     });
+    Parts {
+        ui,
+        content: overlay,
+        title,
+        drop_indicator,
+        size,
+    }
+}
+
+/// Steers the camera with the arrow keys while `widget` has the keyboard
+/// focus, once pan/tilt is on.
+fn steer_with_keys(ui: &Rc<Ui>, widget: &impl IsA<gtk::Widget>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(ui);
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if weak
+            .upgrade()
+            .is_some_and(|ui| ui.ptz.handle_key(key, true))
+        {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    let weak = Rc::downgrade(ui);
+    keys.connect_key_released(move |_, key, _, _| {
+        if let Some(ui) = weak.upgrade() {
+            ui.ptz.handle_key(key, false);
+        }
+    });
+    widget.add_controller(keys);
+}
+
+/// Starts the connection and the loop that watches the stream.
+fn start(ui: &Rc<Ui>) {
+    ui.connect_camera();
+    let ui = Rc::clone(ui);
+    glib::timeout_add_local(Duration::from_millis(100), move || ui.poll());
+}
+
+pub fn open(
+    parent: &adw::ApplicationWindow,
+    source: Source,
+    on_select: impl Fn(String) + 'static,
+) -> adw::Window {
+    let name = source.name.clone();
+    let dialogs = Rc::new(glib::WeakRef::new());
+    let parts = build(
+        &dialogs,
+        parent.upcast_ref::<gtk::Window>().downgrade(),
+        source,
+        on_select,
+    );
+    let (video_width, video_height) = initial_video_size(
+        parts.size.and_then(|(width, _)| width),
+        parts.size.and_then(|(_, height)| height),
+    );
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&parts.title));
+    header.pack_end(&parts.drop_indicator);
+    let layout = adw::ToolbarView::new();
+    layout.add_top_bar(&header);
+    layout.set_content(Some(&parts.content));
+    let window = adw::Window::builder()
+        .transient_for(parent)
+        .destroy_with_parent(true)
+        .modal(false)
+        .title(&name)
+        .default_width(video_width)
+        .default_height(video_height)
+        .content(&layout)
+        .build();
+    let (_, header_height, _, _) = header.measure(gtk::Orientation::Vertical, video_width);
+    window.set_default_size(video_width, video_height + header_height);
+    dialogs.set(Some(window.upcast_ref::<gtk::Window>()));
+    let ui = parts.ui;
+    steer_with_keys(&ui, &window);
+    let weak = Rc::downgrade(&ui);
+    window.connect_is_active_notify(move |window| {
+        if !window.is_active()
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.ptz.deactivate();
+        }
+    });
     WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
         windows.retain(|(window, ui)| window.upgrade().is_some() && ui.upgrade().is_some());
@@ -536,10 +619,76 @@ pub fn open(
             ui.close();
         }
     });
-    ui.connect_camera();
-    glib::timeout_add_local(Duration::from_millis(100), move || ui.poll());
+    start(&ui);
     window.present();
     window
+}
+
+/// A camera shown inside an existing window instead of a window of its own.
+pub struct View {
+    ui: Rc<Ui>,
+    root: adw::ToolbarView,
+}
+
+impl View {
+    /// The widget to put in the host window.
+    pub fn widget(&self) -> &adw::ToolbarView {
+        &self.root
+    }
+
+    pub fn change_source(&self, source: Source) {
+        self.ui.change_source(source);
+    }
+
+    /// Steers the camera with an arrow key once pan/tilt is on. Returns
+    /// whether the key was used.
+    pub fn handle_key(&self, key: gtk::gdk::Key, pressed: bool) -> bool {
+        self.ui.ptz.handle_key(key, pressed)
+    }
+
+    pub fn deactivate_ptz(&self) {
+        self.ui.ptz.deactivate();
+    }
+
+    /// Stops the stream, pan/tilt and any recording. Recordings finish in
+    /// the background.
+    pub fn close(&self) {
+        self.ui.close();
+    }
+}
+
+/// Builds the full screen view of a camera for `host`: the stream with its
+/// overlay controls under a bar with a Leave Full Screen button. It starts
+/// connecting at once. `on_leave` runs for the button.
+pub fn embed(
+    host: &adw::ApplicationWindow,
+    source: Source,
+    on_select: impl Fn(String) + 'static,
+    on_leave: impl Fn() + 'static,
+) -> View {
+    let host: &gtk::Window = host.upcast_ref();
+    let dialogs = Rc::new(host.downgrade());
+    let parts = build(&dialogs, host.downgrade(), source, on_select);
+    let leave = gtk::Button::new();
+    leave.set_child(Some(
+        &adw::ButtonContent::builder()
+            .icon_name("view-restore-symbolic")
+            .label("Leave Full Screen")
+            .build(),
+    ));
+    leave.set_tooltip_text(Some("Leave Full Screen (Esc)"));
+    leave.connect_clicked(move |_| on_leave());
+    let header = adw::HeaderBar::new();
+    header.set_show_start_title_buttons(false);
+    header.set_show_end_title_buttons(false);
+    header.pack_start(&leave);
+    header.set_title_widget(Some(&parts.title));
+    header.pack_end(&parts.drop_indicator);
+    let root = adw::ToolbarView::new();
+    root.add_top_bar(&header);
+    root.set_content(Some(&parts.content));
+    start(&parts.ui);
+    View { ui: parts.ui, root }
 }
 
 pub fn change_profile(window: &adw::Window, source: Source) {
@@ -551,35 +700,7 @@ pub fn change_profile(window: &adw::Window, source: Source) {
                 .then(|| ui.upgrade())
                 .flatten()
         }) {
-            ui.ptz.deactivate();
-            ui.capture.cancel_snapshot();
-            {
-                let mut state = ui.state.borrow_mut();
-                if state.closed {
-                    return;
-                }
-                state.connecting = None;
-                stop_player(&mut state);
-                state.retry_at = None;
-                state.backoff.reset();
-            }
-            ui.drop_indicator.set_visible(false);
-            ui.picture.set_paintable(gtk::gdk::Paintable::NONE);
-            ui.capture.set_stream(None);
-            ui.capture.set_camera(&source);
-            let profile =
-                stream::window_profile(&source.profiles, source.selected_profile.as_deref());
-            ui.title.set_title(&source.name);
-            ui.title.set_subtitle(&subtitle(
-                &source.model,
-                profile.map_or("", |profile| &profile.name),
-            ));
-            let token = profile.map(|profile| profile.token.clone());
-            *ui.source.borrow_mut() = source.clone();
-            ui.ptz.configure(source, token);
-            ui.update_profiles();
-            ui.status.set_visible(true);
-            ui.connect_camera();
+            ui.change_source(source);
         }
     });
 }
