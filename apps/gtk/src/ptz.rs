@@ -39,7 +39,7 @@ impl PtzControl {
         on_error: impl Fn(String) + 'static,
     ) -> Rc<Self> {
         let button = gtk::ToggleButton::new();
-        button.add_css_class("flat");
+        button.add_css_class("osd");
         button.add_css_class("circular");
         let icon = gtk::DrawingArea::new();
         icon.set_content_width(16);

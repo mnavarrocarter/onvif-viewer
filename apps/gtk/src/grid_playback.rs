@@ -87,7 +87,7 @@ pub struct GridPlayback {
     widget: gtk::Overlay,
     picture: gtk::Picture,
     zoom: Rc<ZoomView>,
-    status: gtk::Label,
+    status: adw::StatusPage,
     capture: Rc<Capture>,
     /// Called when the tile stops playing by itself.
     on_stopped: RefCell<Option<Box<dyn Fn()>>>,
@@ -102,13 +102,16 @@ impl GridPlayback {
         picture.set_hexpand(true);
         picture.set_vexpand(true);
 
-        let status = gtk::Label::new(Some("Stopped"));
-        status.set_wrap(true);
-        status.set_halign(gtk::Align::Center);
-        status.set_valign(gtk::Align::Center);
-        status.add_css_class("grid-status");
-        // Wheel and drag over the text still reach the zoomed picture.
+        // A compact status page: plain text for the normal states, with an
+        // error icon above it when playback failed for good.
+        let status = adw::StatusPage::builder()
+            .description("Stopped")
+            .css_classes(["compact", "grid-status"])
+            .build();
+        // Wheel and drag over the status still reach the zoomed picture.
         status.set_can_target(false);
+        status.set_focusable(false);
+        status.set_focus_on_click(false);
 
         let widget = gtk::Overlay::new();
         widget.set_hexpand(true);
@@ -224,8 +227,7 @@ impl GridPlayback {
         state.retry_at = None;
         state.paused = false;
         drop(state);
-        self.status.set_text("Stopped");
-        self.status.set_visible(true);
+        self.show_status("Stopped", None);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -248,8 +250,7 @@ impl GridPlayback {
         state.paused = true;
         state.retry_at = None;
         drop(state);
-        self.status.set_text("Paused while out of view");
-        self.status.set_visible(true);
+        self.show_status("Paused while out of view", None);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -312,6 +313,14 @@ impl GridPlayback {
         self.capture.set_stream(None);
     }
 
+    /// Shows `text` over the video, with an icon above it for errors.
+    fn show_status(&self, text: &str, icon: Option<&str>) {
+        self.status.set_icon_name(icon);
+        self.status
+            .set_description(Some(&glib::markup_escape_text(text)));
+        self.status.set_visible(true);
+    }
+
     /// Stops playback for a failure that retrying cannot fix.
     fn fail(&self, message: &str) {
         self.clear_playback();
@@ -319,8 +328,7 @@ impl GridPlayback {
         state.playing = false;
         state.retry_at = None;
         drop(state);
-        self.status.set_text(message);
-        self.status.set_visible(true);
+        self.show_status(message, Some("dialog-error-symbolic"));
         if let Some(on_stopped) = &*self.on_stopped.borrow() {
             on_stopped();
         }
@@ -335,9 +343,7 @@ impl GridPlayback {
         let delay = state.backoff.next_delay(now);
         state.retry_at = Some(now + delay);
         drop(state);
-        self.status
-            .set_text(&reconnect::waiting_message(message, delay));
-        self.status.set_visible(true);
+        self.show_status(&reconnect::waiting_message(message, delay), None);
     }
 
     fn connect_camera(self: &Rc<Self>) -> bool {
@@ -360,8 +366,7 @@ impl GridPlayback {
         state.connecting = Some(connecting);
         state.paused = false;
         drop(state);
-        self.status.set_text("Connecting to camera…");
-        self.status.set_visible(true);
+        self.show_status("Connecting to camera…", None);
         true
     }
 

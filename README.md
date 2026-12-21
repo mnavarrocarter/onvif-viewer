@@ -8,7 +8,7 @@ A native Linux desktop application for viewing ONVIF cameras with GTK4, libadwai
 
 ## Requirements
 
-Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, GStreamer, SQLite and D-Bus (`libdbus-1`) development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
+Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.5 or later, GStreamer, SQLite and D-Bus (`libdbus-1`) development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
 
 ## UI behaviour spec
 

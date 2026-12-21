@@ -65,18 +65,15 @@ fn build_ui(app: &Application) {
     empty.set_child(Some(&empty_add));
     empty_add.set_sensitive(false);
 
-    let load_status = gtk::Label::new(Some("Loading camera library…"));
-    load_status.set_wrap(true);
-    load_status.set_max_width_chars(65);
+    let load_status = adw::StatusPage::builder()
+        .icon_name("content-loading-symbolic")
+        .title("Loading camera library…")
+        .build();
     let load_retry = gtk::Button::with_label("Retry");
     load_retry.set_halign(gtk::Align::Center);
-    let load_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    load_body.set_valign(gtk::Align::Center);
-    load_body.set_halign(gtk::Align::Center);
-    load_body.set_margin_start(24);
-    load_body.set_margin_end(24);
-    load_body.append(&load_status);
-    load_body.append(&load_retry);
+    load_retry.add_css_class("pill");
+    load_retry.set_sensitive(false);
+    load_status.set_child(Some(&load_retry));
 
     let grid = gtk::FlowBox::new();
     grid.set_selection_mode(gtk::SelectionMode::None);
@@ -96,7 +93,7 @@ fn build_ui(app: &Application) {
     grid_wrapper.append(&grid);
     let scroll = gtk::ScrolledWindow::builder().child(&grid_wrapper).build();
     let stack = gtk::Stack::new();
-    stack.add_named(&load_body, Some("loading"));
+    stack.add_named(&load_status, Some("loading"));
     stack.set_visible_child_name("loading");
     stack.add_named(&empty, Some("empty"));
     stack.add_named(&scroll, Some("sources"));
