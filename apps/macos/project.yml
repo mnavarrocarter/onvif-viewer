@@ -48,6 +48,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mnavarrocarter.onvif-viewer
         PRODUCT_NAME: ONVIF Viewer
+        PRODUCT_MODULE_NAME: ONVIFViewer
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
         # viewer.h is the checked-in header of crates/ffi.
         HEADER_SEARCH_PATHS: "\"$(SRCROOT)/../../crates/ffi/include\""
@@ -62,3 +63,34 @@ targets:
         basedOnDependencyAnalysis: false
         outputFiles:
           - $(DERIVED_FILE_DIR)/rust/libviewer_ffi.a
+
+  # Unit tests of the Swift wrappers. They run inside the app (TEST_HOST), which
+  # carries the linked Rust library, so the tests call the real core.
+  ONVIFViewerTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: ONVIFViewer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mnavarrocarter.onvif-viewer.tests
+        GENERATE_INFOPLIST_FILE: YES
+        # `@testable import` reads the app's bridging header, which includes viewer.h.
+        HEADER_SEARCH_PATHS: "\"$(SRCROOT)/../../crates/ffi/include\""
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/ONVIF Viewer.app/Contents/MacOS/ONVIF Viewer"
+
+schemes:
+  ONVIFViewer:
+    build:
+      targets:
+        ONVIFViewer: all
+        ONVIFViewerTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - ONVIFViewerTests

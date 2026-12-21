@@ -125,6 +125,11 @@ jobs:
       - name: Build (Debug)
         working-directory: apps/macos
         run: xcodebuild -project ONVIFViewer.xcodeproj -scheme ONVIFViewer -configuration Debug -destination 'platform=macOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      # Unit tests of the Swift wrappers, hosted in the app. They use a
+      # throwaway library directory and Keychain service.
+      - name: Test (Debug)
+        working-directory: apps/macos
+        run: xcodebuild -project ONVIFViewer.xcodeproj -scheme ONVIFViewer -configuration Debug -destination 'platform=macOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
       # Runs the app far enough to call into the Rust core, then exits.
       - name: Check the app links the core (Debug)
         working-directory: apps/macos
