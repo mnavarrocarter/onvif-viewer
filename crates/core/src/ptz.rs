@@ -195,7 +195,7 @@ async fn stop_before_leaving(
 // One worker serializes movement and stop requests across profile changes.
 // Every camera request is abandoned when the request changes, so a new
 // direction, a new target or shutdown never waits for a slow camera.
-pub async fn run(mut requests: watch::Receiver<Request>, events: impl Fn(Event)) {
+async fn run(mut requests: watch::Receiver<Request>, events: impl Fn(Event)) {
     let mut connection: Option<Connection> = None;
     let mut lease: Option<Lease> = None;
     let mut moving = false;
