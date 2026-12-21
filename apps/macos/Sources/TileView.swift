@@ -61,7 +61,6 @@ struct TileView: View {
             Spacer()
             PtzToggleButton(input: input) { focus = .video }
             CaptureControls(capture: capture)
-            CaptureControls(capture: capture)
             Button(action: expand) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                 .help("Expand")
                 .accessibilityLabel("Expand")
