@@ -10,6 +10,10 @@ A native Linux desktop application for viewing ONVIF cameras with GTK4, libadwai
 
 Rust stable, Cargo, `pkg-config`, GTK4, libadwaita 1.4 or later, GStreamer, SQLite and D-Bus (`libdbus-1`) development libraries are required to build. Playback also requires the GStreamer GTK4 paintable sink, RTSP, audio output and appropriate depayloader and decoder plugins for the camera's streams (for example H.264 and G.711 plugins). Snapshots require a GStreamer JPEG encoder. Recording additionally requires the Matroska muxer and appropriate RTP depayloaders/parsers.
 
+## UI behaviour spec
+
+The behaviour every frontend (GTK, macOS, Windows) must follow is specified in [`docs/ui-spec/`](docs/ui-spec/README.md).
+
 ## Continuous integration
 
 Pull requests run independent checks for formatting, Clippy and workspace tests. They also check that the title and every commit header are Conventional Commit headers of at most 72 characters (for example, `fix: handle stream disconnects`); merge commits are skipped. New commits and edits to a pull request rerun these checks. Pushes to `main` run the Rust checks. Clippy also checks the app without the optional LAN viewer (`--no-default-features`). Clippy and tests install the native development libraries on Ubuntu and cache Rust dependencies and build artifacts.
