@@ -1,461 +1,90 @@
-//! H.264 depacketization (RFC 6184): RTP packets in, access units out.
-//!
-//! An [`AccessUnit`] is one encoded picture in **Annex-B** form: NAL units
-//! separated by `00 00 00 01` start codes. Annex-B is self-describing, which
-//! suits both consumers this crate feeds. Decoders (GStreamer's `h264parse`,
-//! VA-API, NVDEC, Android's `MediaCodec`) take it as it is, and muxers convert
-//! it to length-prefixed samples in one pass over the start codes, building
-//! their `avcC` box from [`Depacketizer::parameters`].
+//! H.264 depacketization (RFC 6184): which NAL units a camera sends, and how.
 //!
 //! Every keyframe carries its SPS and PPS in-band, so each one starts a
 //! decodable stream by itself, wherever a decoder or a recording joins.
 //!
-//! # Starting and losing packets
-//!
-//! No access unit is emitted before the first IDR picture whose SPS and PPS
-//! are known, from the camera's `sprop-parameter-sets` or from the stream
-//! itself. That matches what a recording needs, since earlier pictures refer
-//! to pictures that were never received.
-//!
-//! The session reads RTP interleaved on the RTSP connection, which is
-//! ordered and reliable, so reordering does not occur. Duplicate and late
-//! packets are dropped all the same. When a packet is missing, the picture
-//! it may have belonged to, which is the one being assembled and the one the
-//! next packet starts, is dropped rather than emitted incomplete. The next
-//! access unit is flagged [`discontinuity`](AccessUnit::discontinuity): what
-//! follows may refer to pictures that were lost, so a consumer that cannot
-//! conceal that waits for the next [`keyframe`](AccessUnit::keyframe).
-//!
-//! A picture is complete once its marker packet arrives, or once a packet of
-//! a later picture does, so a camera that never sets the marker delays each
-//! picture by one; [`Depacketizer::flush`] ends the last one when the
-//! stream ends. Only IDR pictures count as keyframes: a camera that refreshes
-//! with recovery points alone never starts.
+//! Only non-interleaved packetization is read: single NAL unit packets, STAP-A
+//! and FU-A. A camera that interleaves (STAP-B, MTAP, FU-B) is not
+//! supported, and its pictures are dropped.
 
-use crate::{Error, ErrorKind, MediaKind, Packet, Track};
-use base64::Engine as _;
-use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use std::time::Duration;
-
-const START_CODE: [u8; 4] = [0, 0, 0, 1];
+use crate::depacketize::{Class, Codec, Format, Payload, Picture, has_recovery_point};
 
 /// NAL unit types, from RFC 6184 and H.264 table 7-1.
 const NAL_SLICE: u8 = 1;
 const NAL_IDR: u8 = 5;
+const NAL_SEI: u8 = 6;
 const NAL_SPS: u8 = 7;
 const NAL_PPS: u8 = 8;
 const NAL_AUD: u8 = 9;
 const NAL_STAP_A: u8 = 24;
 const NAL_FU_A: u8 = 28;
 
-/// How far behind the expected sequence number a packet is still taken for a
-/// late or duplicate one. Farther back is a camera that restarted its count.
-const LATE: u16 = 512;
-
-/// The most NAL units of a picture, bounding what a hostile camera can make
-/// the depacketizer hold.
-const MAX_NALS: usize = 4096;
-
-/// The largest picture to assemble. A bigger one means the stream is broken.
-const MAX_ACCESS_UNIT: usize = 16 * 1024 * 1024;
-
-/// One encoded picture.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccessUnit {
-    /// When to present the picture, since the first one this depacketizer
-    /// emitted. It is built from the RTP timestamp, which wraps every 13
-    /// hours, so it keeps counting past that.
-    pub pts: Duration,
-    /// The picture's NAL units in Annex-B form. A keyframe begins with its
-    /// SPS and PPS.
-    pub data: Vec<u8>,
-    /// Whether it is an IDR picture, which a decoder can start from.
-    pub keyframe: bool,
-    /// Whether data may have been lost since the previous access unit: a
-    /// missing packet, a dropped picture or a restarted stream.
-    pub discontinuity: bool,
-}
-
-/// The parameter sets that configure the decoder, as raw NAL units without
-/// start codes. They are the latest SPS and PPS the camera announced, in its
-/// description or in a whole picture. A stream that uses several of either
-/// carries them all in-band in its keyframes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Parameters {
-    pub sps: Vec<u8>,
-    pub pps: Vec<u8>,
-}
-
-/// Turns the RTP packets of one H.264 track into access units.
 #[derive(Debug)]
-pub struct Depacketizer {
-    track: usize,
-    payload_type: u8,
-    clock_rate: u32,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
-    /// The SSRC and next sequence number expected.
-    expected: Option<(u32, u16)>,
-    /// The picture being assembled.
-    current: Picture,
-    /// The fragmented NAL unit being assembled, with its header byte first.
-    fragment: Option<Vec<u8>>,
-    /// Packets were lost since the last emitted access unit.
-    lost: bool,
-    /// An IDR picture with parameters has been emitted.
-    started: bool,
-    time: Clock,
-}
+pub(crate) struct H264;
 
-#[derive(Debug, Default)]
-struct Picture {
-    timestamp: u32,
-    nals: Vec<Vec<u8>>,
-    size: usize,
-    damaged: bool,
-}
+impl Format for H264 {
+    const CODEC: Codec = Codec::H264;
+    const ENCODING: &'static str = "H264";
+    const HEADER: usize = 1;
+    const SPROP: &'static [&'static str] = &["sprop-parameter-sets"];
+    const PARAMETER_SETS: usize = 2;
 
-impl Picture {
-    fn is_empty(&self) -> bool {
-        self.nals.is_empty() && !self.damaged
-    }
-}
-
-impl Depacketizer {
-    /// A depacketizer for `track`, which must be H.264 video. Its
-    /// `sprop-parameter-sets` give the parameter sets before the stream does.
-    pub fn new(track: &Track) -> Result<Self, Error> {
-        if track.kind != MediaKind::Video || !track.is_encoding("H264") {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "The track does not carry H.264 video.",
-            ));
-        }
-        let mut depacketizer = Self {
-            track: track.index,
-            payload_type: track.payload_type,
-            clock_rate: track.clock_rate,
-            sps: None,
-            pps: None,
-            expected: None,
-            current: Picture::default(),
-            fragment: None,
-            lost: false,
-            started: false,
-            time: Clock::default(),
-        };
-        for nal in track
-            .fmtp
-            .iter()
-            .flat_map(|fmtp| sprop_parameter_sets(fmtp))
-        {
-            depacketizer.learn(&nal);
-        }
-        Ok(depacketizer)
-    }
-
-    /// The parameter sets known so far, once both an SPS and a PPS are.
-    pub fn parameters(&self) -> Option<Parameters> {
-        Some(Parameters {
-            sps: self.sps.clone()?,
-            pps: self.pps.clone()?,
-        })
-    }
-
-    /// Takes the next RTP packet of the track, returning the access units it
-    /// completes. Packets of other tracks are ignored.
-    pub fn push(&mut self, packet: &Packet) -> Vec<AccessUnit> {
-        let mut out = Vec::new();
-        if packet.track != self.track || packet.payload_type != self.payload_type {
-            return out;
-        }
-        let mut gap = false;
-        if let Some((ssrc, next)) = self.expected {
-            if ssrc != packet.ssrc {
-                // A new stream: what came before is over, with its own clock.
-                self.lose();
-                self.finish(&mut out);
-                self.time.rebase();
-            } else if (1..=LATE).contains(&next.wrapping_sub(packet.sequence_number)) {
-                return out;
-            } else if packet.sequence_number != next {
-                // Anything else is a loss, however far the number jumped.
-                self.lose();
-                gap = true;
-            }
-        }
-        self.expected = Some((packet.ssrc, packet.sequence_number.wrapping_add(1)));
-
-        let assembling = self.fragment.is_some() || !self.current.is_empty();
-        if assembling && packet.timestamp != self.current.timestamp {
-            // The marker packet never came, or a lost packet hid it.
-            self.finish(&mut out);
-        }
-        self.current.timestamp = packet.timestamp;
-        if gap {
-            // The lost packets may have held the start of this picture.
-            self.current.damaged = true;
-        }
-        self.nal_units(&packet.payload);
-        if packet.marker {
-            self.finish(&mut out);
-        }
-        out
-    }
-
-    /// Ends the picture being assembled, for when the stream ends and no
-    /// later packet will. It is emitted unless it is known to be damaged.
-    pub fn flush(&mut self) -> Vec<AccessUnit> {
-        let mut out = Vec::new();
-        self.finish(&mut out);
-        out
-    }
-
-    /// Records that a packet is missing: whatever is being assembled cannot
-    /// be completed.
-    fn lose(&mut self) {
-        self.lost = true;
-        self.fragment = None;
-        if !self.current.nals.is_empty() {
-            self.current.damaged = true;
-        }
-    }
-
-    fn nal_units(&mut self, payload: &[u8]) {
+    fn payload(payload: &[u8]) -> Payload<'_> {
         let Some(&header) = payload.first() else {
-            return;
+            return Payload::Unsupported;
         };
         match header & 0x1f {
-            1..=23 => {
-                // A fragment in progress was interrupted by a whole NAL unit.
-                self.abandon_fragment();
-                self.add(payload.to_vec());
-            }
-            NAL_STAP_A => {
-                self.abandon_fragment();
-                let mut rest = &payload[1..];
-                while let [high, low, tail @ ..] = rest {
-                    let size = usize::from(u16::from_be_bytes([*high, *low]));
-                    if size == 0 || size > tail.len() {
-                        self.current.damaged = true;
-                        return;
-                    }
-                    let (nal, after) = tail.split_at(size);
-                    self.add(nal.to_vec());
-                    rest = after;
-                }
-                if !rest.is_empty() {
-                    self.current.damaged = true;
-                }
-            }
-            NAL_FU_A => self.fragment(header, &payload[1..]),
+            1..=23 => Payload::Single,
+            NAL_STAP_A => Payload::Aggregate(&payload[1..]),
+            NAL_FU_A => match payload[1..].split_first() {
+                Some((&fu, data)) => Payload::Fragment {
+                    header: [(header & 0xe0) | (fu & 0x1f), 0],
+                    start: fu & 0x80 != 0,
+                    end: fu & 0x40 != 0,
+                    data,
+                },
+                None => Payload::Unsupported,
+            },
             // STAP-B, MTAPs and FU-B need interleaved packetization, which
             // cameras do not use over RTSP.
-            _ => self.current.damaged = true,
+            _ => Payload::Unsupported,
         }
     }
 
-    fn fragment(&mut self, indicator: u8, rest: &[u8]) {
-        let Some((&fu, data)) = rest.split_first() else {
-            self.current.damaged = true;
-            return;
-        };
-        let (start, end) = (fu & 0x80 != 0, fu & 0x40 != 0);
-        if start {
-            self.abandon_fragment();
-            let mut nal = Vec::with_capacity(data.len() + 1);
-            nal.push((indicator & 0xe0) | (fu & 0x1f));
-            nal.extend_from_slice(data);
-            self.fragment = Some(nal);
-        } else if let Some(nal) = &mut self.fragment {
-            nal.extend_from_slice(data);
-            if self.current.size + nal.len() > MAX_ACCESS_UNIT {
-                self.fragment = None;
-                self.current.damaged = true;
-            }
-        } else {
-            // The start of the fragmented NAL unit was never received.
-            self.current.damaged = true;
-        }
-        if end && let Some(nal) = self.fragment.take() {
-            self.add(nal);
-        }
-    }
-
-    fn abandon_fragment(&mut self) {
-        if self.fragment.take().is_some() {
-            self.current.damaged = true;
-        }
-    }
-
-    fn add(&mut self, nal: Vec<u8>) {
-        let kind = nal[0] & 0x1f;
+    fn valid(nal: &[u8]) -> bool {
         // Packetization types and the forbidden bit never belong in a NAL
         // unit of a picture.
-        let invalid = nal[0] & 0x80 != 0 || kind == 0 || kind >= NAL_STAP_A;
-        if invalid
-            || self.current.nals.len() >= MAX_NALS
-            || self.current.size + nal.len() > MAX_ACCESS_UNIT
-        {
-            self.current.damaged = true;
-            return;
-        }
-        self.current.size += nal.len() + START_CODE.len();
-        self.current.nals.push(nal);
+        let kind = nal[0] & 0x1f;
+        nal[0] & 0x80 == 0 && kind != 0 && kind < NAL_STAP_A
     }
 
-    /// Remembers a parameter set announced in the stream.
-    fn learn(&mut self, nal: &[u8]) {
+    fn classify(nal: &[u8]) -> Class {
         match nal.first().map(|header| header & 0x1f) {
-            Some(NAL_SPS) => self.sps = Some(nal.to_vec()),
-            Some(NAL_PPS) => self.pps = Some(nal.to_vec()),
-            _ => {}
+            Some(NAL_SPS) => Class::Parameter(0),
+            Some(NAL_PPS) => Class::Parameter(1),
+            Some(NAL_AUD) => Class::Delimiter,
+            Some(NAL_IDR) => Class::Picture(Picture::Idr),
+            Some(NAL_SLICE) => Class::Picture(Picture::Other),
+            Some(NAL_SEI) if has_recovery_point(&nal[1..]) => Class::RecoveryPoint,
+            _ => Class::Other,
         }
     }
 
-    /// Ends the picture being assembled, emitting it when it is whole and the
-    /// stream has begun.
-    fn finish(&mut self, out: &mut Vec<AccessUnit>) {
-        let picture = std::mem::take(&mut self.current);
-        let is_type = |nal: &Vec<u8>, kind: u8| nal[0] & 0x1f == kind;
-        let has_picture = picture
-            .nals
-            .iter()
-            .any(|nal| is_type(nal, NAL_SLICE) || is_type(nal, NAL_IDR));
-        if self.fragment.is_some() {
-            // Its end has not arrived, yet the picture is over.
-            self.fragment = None;
-            self.lost = true;
-            return;
-        }
-        if picture.damaged {
-            self.lost = true;
-            return;
-        }
-        for nal in &picture.nals {
-            self.learn(nal);
-        }
-        if !has_picture {
-            return;
-        }
-        let keyframe = picture.nals.iter().any(|nal| is_type(nal, NAL_IDR));
-        if !self.started && !(keyframe && begins_whole(&picture.nals)) {
-            return;
-        }
-        let mut data = Vec::with_capacity(picture.size + 2 * START_CODE.len());
-        let mut nals = picture.nals.iter().peekable();
-        while let Some(nal) = nals.next_if(|nal| is_type(nal, NAL_AUD)) {
-            push_nal(&mut data, nal);
-        }
-        if keyframe {
-            // Parameter sets first, in order, with what the picture lacks
-            // filled in, so it stands alone.
-            let of = |kind| picture.nals.iter().filter(move |nal| is_type(nal, kind));
-            let (sps, pps) = (self.sps.as_deref(), self.pps.as_deref());
-            let (Some(sps), Some(pps)) = (sps, pps) else {
-                return;
-            };
-            for (kind, stored) in [(NAL_SPS, sps), (NAL_PPS, pps)] {
-                match of(kind).count() {
-                    0 => push_nal(&mut data, stored),
-                    _ => of(kind).for_each(|nal| push_nal(&mut data, nal)),
-                }
-            }
-        }
-        for nal in nals {
-            if !keyframe || !(is_type(nal, NAL_SPS) || is_type(nal, NAL_PPS)) {
-                push_nal(&mut data, nal);
-            }
-        }
-        self.started = true;
-        out.push(AccessUnit {
-            pts: self.time.pts(picture.timestamp, self.clock_rate),
-            data,
-            keyframe,
-            discontinuity: std::mem::take(&mut self.lost),
-        });
+    /// A slice starts at the first macroblock when the first bit of its
+    /// `first_mb_in_slice` is set.
+    fn begins_picture(nal: &[u8]) -> bool {
+        nal.get(1).is_some_and(|byte| byte & 0x80 != 0)
     }
-}
-
-/// Whether the NAL units can be all of a picture, for one joined mid-stream:
-/// it begins with something other than a later slice. A slice starts at the
-/// first macroblock when the first bit of its `first_mb_in_slice` is set.
-fn begins_whole(nals: &[Vec<u8>]) -> bool {
-    match nals.first() {
-        Some(nal) if matches!(nal[0] & 0x1f, NAL_SLICE | NAL_IDR) => {
-            nal.get(1).is_some_and(|byte| byte & 0x80 != 0)
-        }
-        Some(_) => true,
-        None => false,
-    }
-}
-
-fn push_nal(data: &mut Vec<u8>, nal: &[u8]) {
-    data.extend_from_slice(&START_CODE);
-    data.extend_from_slice(nal);
-}
-
-/// Extends the 32-bit RTP timestamp past its wrap-around, counting from the
-/// first one.
-#[derive(Debug, Default)]
-struct Clock {
-    /// Ticks since the first timestamp, and the last timestamp seen. `None`
-    /// until the first timestamp, and again after a [`rebase`](Self::rebase).
-    extended: i64,
-    last: Option<u32>,
-}
-
-impl Clock {
-    /// Prepares for a next timestamp from an unrelated clock, as after the
-    /// camera restarts its stream. It lands one tick after the last one, so
-    /// that time keeps moving forward.
-    fn rebase(&mut self) {
-        self.extended += 1;
-        self.last = None;
-    }
-
-    fn pts(&mut self, timestamp: u32, clock_rate: u32) -> Duration {
-        let last = self.last.unwrap_or(timestamp);
-        // A signed difference, so a timestamp slightly before the last one
-        // (a picture shown out of decoding order) does not jump forward.
-        self.extended += i64::from(timestamp.wrapping_sub(last) as i32);
-        self.last = Some(timestamp);
-        let ticks = u64::try_from(self.extended).unwrap_or(0);
-        let rate = u64::from(clock_rate);
-        Duration::new(ticks / rate, ((ticks % rate) * 1_000_000_000 / rate) as u32)
-    }
-}
-
-/// Cameras differ on the padding and trailing bits of `sprop-parameter-sets`.
-const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
-    &base64::alphabet::STANDARD,
-    GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-        .with_decode_allow_trailing_bits(true),
-);
-
-/// The NAL units of a `sprop-parameter-sets` parameter in an `a=fmtp` value.
-fn sprop_parameter_sets(fmtp: &str) -> Vec<Vec<u8>> {
-    let Some(value) = fmtp.split(';').find_map(|parameter| {
-        let (name, value) = parameter.split_once('=')?;
-        name.trim()
-            .eq_ignore_ascii_case("sprop-parameter-sets")
-            .then_some(value)
-    }) else {
-        return Vec::new();
-    };
-    value
-        .split(',')
-        .filter_map(|set| {
-            let nal = LENIENT_BASE64.decode(set.trim()).ok()?;
-            (!nal.is_empty()).then_some(nal)
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::depacketize::MAX_NALS;
+    use crate::{AccessUnit, Depacketizer, MediaKind, Packet, Track};
+    use std::time::Duration;
+
+    const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
     const SPS: &[u8] = &[0x67, 0x42, 0x00, 0x1f, 0x95, 0xa8, 0x14, 0x01, 0x6e, 0x81];
     const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
@@ -565,7 +194,7 @@ mod tests {
     #[test]
     fn rejects_other_tracks() {
         let mut other = track(None);
-        other.encoding = "H265".into();
+        other.encoding = "VP8".into();
         assert!(Depacketizer::new(&other).unwrap_err().is_unsupported());
         let mut audio = track(None);
         audio.kind = MediaKind::Audio;
@@ -949,5 +578,75 @@ mod tests {
         let mut packet = source.single(0, IDR);
         packet.payload_type = 97;
         assert!(depacketizer.push(&packet).is_empty());
+    }
+
+    /// A recovery point SEI: payload type 6, one byte of payload.
+    const RECOVERY: &[u8] = &[0x06, 0x06, 0x01, 0xc4, 0x80];
+    /// An SEI with user data only.
+    const USER_DATA: &[u8] = &[0x06, 0x05, 0x02, 0xaa, 0xbb, 0x80];
+
+    #[test]
+    fn a_recovery_point_starts_a_stream_without_idr_pictures() {
+        let mut depacketizer = Depacketizer::new(&track(Some(SDP_FMTP))).unwrap();
+        let parameters = depacketizer.parameters().unwrap();
+        let mut source = Source::new(0);
+        // A camera that refreshes gradually: no IDR, only recovery points.
+        let packets = [
+            source.single(0, P),
+            source.packet(3000, false, USER_DATA.to_vec()),
+            source.single(3000, P),
+            source.packet(6000, false, RECOVERY.to_vec()),
+            source.single(6000, P),
+            source.single(9000, P),
+        ];
+        let units = push_all(&mut depacketizer, &packets);
+        assert_eq!(units.len(), 2);
+        let sps_pps = [&parameters.sps[..], &parameters.pps[..]];
+        assert_eq!(
+            units[0].data,
+            annex_b(&[sps_pps[0], sps_pps[1], RECOVERY, P])
+        );
+        assert!(units[0].keyframe);
+        assert_eq!(units[0].parameters, Some(parameters));
+        assert_eq!(units[0].pts, Duration::ZERO);
+        assert!(!units[1].keyframe);
+        assert_eq!(units[1].parameters, None);
+    }
+
+    #[test]
+    fn a_recovery_point_needs_parameter_sets_to_start() {
+        let mut depacketizer = Depacketizer::new(&track(None)).unwrap();
+        let mut source = Source::new(0);
+        let packets = [
+            source.packet(0, false, RECOVERY.to_vec()),
+            source.single(0, P),
+        ];
+        assert!(push_all(&mut depacketizer, &packets).is_empty());
+    }
+
+    #[test]
+    fn an_empty_packet_is_not_a_loss() {
+        let mut depacketizer = Depacketizer::new(&track(Some(SDP_FMTP))).unwrap();
+        let mut source = Source::new(0);
+        let packets = [
+            source.packet(0, false, Vec::new()),
+            source.packet(0, false, IDR.to_vec()),
+            source.packet(0, false, Vec::new()),
+            source.packet(0, true, P.to_vec()),
+        ];
+        let units = push_all(&mut depacketizer, &packets);
+        assert_eq!(units.len(), 1);
+        assert!(!units[0].discontinuity);
+    }
+
+    #[test]
+    fn other_sei_messages_do_not_start_a_stream() {
+        let mut depacketizer = Depacketizer::new(&track(Some(SDP_FMTP))).unwrap();
+        let mut source = Source::new(0);
+        let packets = [
+            source.packet(0, false, USER_DATA.to_vec()),
+            source.single(0, P),
+        ];
+        assert!(push_all(&mut depacketizer, &packets).is_empty());
     }
 }
