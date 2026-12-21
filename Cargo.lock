@@ -2654,6 +2654,7 @@ dependencies = [
  "onvif",
  "rusqlite",
  "tempfile",
+ "tokio",
  "url",
  "uuid",
 ]
