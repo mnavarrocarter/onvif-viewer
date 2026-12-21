@@ -10,13 +10,16 @@ enum StreamEvent: Equatable {
 }
 
 /// The stream state of a viewing surface (docs/ui-spec/tiles-and-states.md,
-/// "States"). The app has no tile grid yet, so "paused out of view" is absent.
+/// "States").
 enum PlaybackState: Equatable {
     case stopped
     case connecting
     case live
     case reconnecting(reason: String, delayMs: UInt64)
     case error(String)
+    /// A tile that stayed out of view for a while: its stream is closed, but the
+    /// user still wants playback.
+    case pausedOutOfView
 
     static let defaultReason = "The stream ended or could not be played."
 
@@ -31,13 +34,14 @@ enum PlaybackState: Equatable {
             let seconds = max(1, Int((Double(delayMs) / 1000).rounded()))
             return "\(reason)\nReconnecting in \(seconds) s…"
         case .error(let message): return message
+        case .pausedOutOfView: return "Paused while out of view"
         }
     }
 
     /// Whether the user wants playback: the button shows Stop.
     var wantsPlayback: Bool {
         switch self {
-        case .connecting, .live, .reconnecting: return true
+        case .connecting, .live, .reconnecting, .pausedOutOfView: return true
         case .stopped, .error: return false
         }
     }
@@ -58,6 +62,11 @@ enum PlaybackState: Equatable {
         case firstPicture
         /// No decoder can play this stream; retrying cannot fix it.
         case decoderUnavailable(String)
+        /// A playing tile stayed out of view and its stream was closed.
+        case pauseOutOfView
+        /// A tile came back from a view while the grid is not on screen: it keeps the
+        /// user's wish to play but does not connect until it is seen.
+        case holdOutOfView
     }
 
     func reduced(by event: Event) -> PlaybackState {
@@ -67,14 +76,19 @@ enum PlaybackState: Equatable {
             return .connecting
         case .stop:
             return .stopped
+        case .pauseOutOfView:
+            // Only a stream that is running or about to run pauses.
+            return wantsPlayback ? .pausedOutOfView : self
+        case .holdOutOfView:
+            return .pausedOutOfView
         case .firstPicture:
             return self == .connecting ? .live : self
         case .decoderUnavailable(let message):
-            return wantsPlayback ? .error(message) : self
+            return wantsPlayback && self != .pausedOutOfView ? .error(message) : self
         case .stream(let stream):
             // Events of a session the user stopped, or that already failed for
             // good, do not change what is shown.
-            guard wantsPlayback else { return self }
+            guard wantsPlayback, self != .pausedOutOfView else { return self }
             switch stream {
             case .connecting: return .connecting
             case .streaming: return self == .live ? self : .connecting  // live at the first picture

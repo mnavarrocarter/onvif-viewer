@@ -1,0 +1,129 @@
+import SwiftUI
+
+/// One camera's tile: video letterboxed in a tile of the camera's aspect ratio,
+/// status text, name and a control row (docs/ui-spec/tiles-and-states.md).
+struct TileView: View {
+    @ObservedObject var tile: TileModel
+    @ObservedObject var player: PlayerModel
+    let width: CGFloat
+    let height: CGFloat
+    let expand: () -> Void
+
+    init(tile: TileModel, width: CGFloat, height: CGFloat, expand: @escaping () -> Void) {
+        self.tile = tile
+        self.player = tile.player
+        self.width = width
+        self.height = height
+        self.expand = expand
+    }
+
+    var body: some View {
+        ZStack {
+            VideoArea(tile: tile, player: player, expand: expand)
+            VStack {
+                Spacer()
+                controls
+            }
+        }
+        .frame(width: width, height: height)
+        .background(.black)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+    }
+
+    private var controls: some View {
+        HStack(spacing: 4) {
+            if player.state.wantsPlayback {
+                Button { tile.stop() } label: { Image(systemName: "stop.fill") }
+                    .help("Stop")
+                    .accessibilityLabel("Stop")
+                    .disabled(tile.isCovered)
+            } else {
+                Button { tile.play() } label: { Image(systemName: "play.fill") }
+                    .help("Play")
+                    .accessibilityLabel("Play")
+                    .disabled(tile.isCovered)
+            }
+            Spacer()
+            Button(action: expand) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                .help("Expand")
+                .accessibilityLabel("Expand")
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.45))
+    }
+}
+
+/// The video area of a tile. A click opens the expanded view; a press that moves
+/// more than 4 points is a drag, not a click. It is a keyboard focus stop where
+/// Return or Space does what a click does.
+private struct VideoArea: View {
+    @ObservedObject var tile: TileModel
+    @ObservedObject var player: PlayerModel
+    let expand: () -> Void
+
+    var body: some View {
+        ZStack {
+            VideoSurface(renderer: player.renderer)
+            StatusOverlay(state: player.state)
+        }
+        .overlay(alignment: .topLeading) { CameraNameLabel(text: CameraTitle.title(for: tile.camera)) }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0).onEnded { drag in
+                if hypot(drag.translation.width, drag.translation.height) <= 4 { expand() }
+            })
+        .focusable()
+        .onKeyPress(keys: [.return, .space]) { _ in
+            expand()
+            return .handled
+        }
+        .help(CameraTitle.help(for: tile.camera) ?? tile.camera.name)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(CameraTitle.title(for: tile.camera))
+        .accessibilityValue(StatusIndicator(player.state).label)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { expand() }
+    }
+}
+
+/// The scrolling tile grid (docs/ui-spec/window-and-navigation.md, "Tile grid").
+struct GridView: View {
+    @ObservedObject var grid: GridModel
+
+    private static let space = "tile-grid"
+
+    var body: some View {
+        GeometryReader { proxy in
+            let cameras = grid.tiles.map(\.camera)
+            let layout = GridLayout.compute(
+                content: proxy.size, count: cameras.count, ratio: GridLayout.smallestRatio(of: cameras))
+            let viewport = CGRect(origin: .zero, size: proxy.size)
+            ScrollView {
+                VStack(spacing: GridLayout.gap) {
+                    ForEach(Array(GridLayout.rows(grid.tiles, columns: layout.columns).enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: GridLayout.gap) {
+                            ForEach(row) { tile in
+                                TileView(
+                                    tile: tile, width: layout.tileWidth,
+                                    height: GridLayout.tileHeight(width: layout.tileWidth, ratio: tile.camera.tileRatio),
+                                    expand: { grid.expand(tile.id) })
+                                    .padding(GridLayout.tilePadding / 2)
+                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { frame in
+                                        tile.setInViewport(TileVisibility.isVisible(frame: frame, in: viewport))
+                                    }
+                            }
+                        }
+                    }
+                }
+                .padding(GridLayout.margin)
+                .frame(maxWidth: .infinity)
+            }
+            .coordinateSpace(name: Self.space)
+        }
+    }
+}

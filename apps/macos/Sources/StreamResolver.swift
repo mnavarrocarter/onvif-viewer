@@ -9,8 +9,8 @@ import Foundation
 /// handle is therefore freed by the awaiting side, after the result arrived.
 enum StreamResolver {
     /// The RTSP URL for `camera`'s selected profile. A camera saved without a
-    /// profile (the add sheet does not probe yet) is probed first, and the
-    /// first profile it offers is used; nothing is saved.
+    /// profile (saved before the add sheet probed, or with the one it found
+    /// gone) is probed first, and the first profile it offers is used; nothing is saved.
     static func streamURL(for camera: Camera, password: String) async throws -> String {
         var token = camera.selectedProfile ?? ""
         if token.isEmpty {
@@ -45,25 +45,28 @@ enum StreamResolver {
         }
     }
 
-    private static func firstProfileToken(of camera: Camera, password: String) async throws -> String {
+    /// Asks the camera at `address` for its model, serial and profiles. Nothing is saved.
+    static func probe(address: String, username: String, password: String) async throws -> ProbedCamera {
         try await run { pending in
-            camera.address.withCString { address in
-                camera.username.withCString { username in
+            address.withCString { address in
+                username.withCString { username in
                     password.withCString { password in
                         var callbacks = ViewerProbeCallbacks(
                             user_data: pending.retain(),
                             on_done: { user, status, list, message in
-                                let pending = Unmanaged<Pending<String>>.fromOpaque(user!).takeUnretainedValue()
+                                let pending = Unmanaged<Pending<ProbedCamera>>.fromOpaque(user!).takeUnretainedValue()
                                 defer { viewer_camera_list_free(list) }
                                 if status == Int32(VIEWER_STATUS_OK.rawValue), let list, viewer_camera_list_len(list) > 0,
-                                   let camera = viewer_camera_list_get(list, 0),
-                                   let token = camera.pointee.selected_profile.map({ String(cString: $0) }), !token.isEmpty {
-                                    pending.finish(.success(token))
+                                   let raw = viewer_camera_list_get(list, 0) {
+                                    let camera = Camera(raw.pointee)
+                                    pending.finish(.success(ProbedCamera(
+                                        model: camera.model, serial: camera.serial,
+                                        selectedProfile: camera.selectedProfile, profiles: camera.profiles)))
                                 } else {
-                                    pending.finish(.failure(failure(message, "The camera offers no video profile.")))
+                                    pending.finish(.failure(failure(message, "The camera did not answer.")))
                                 }
                             },
-                            destroy: { user in Unmanaged<Pending<String>>.fromOpaque(user!).release() })
+                            destroy: { user in Unmanaged<Pending<ProbedCamera>>.fromOpaque(user!).release() })
                         var request: OpaquePointer?
                         let status = viewer_camera_probe(address, username, password, &callbacks, &request)
                         return (status, request)
@@ -71,6 +74,12 @@ enum StreamResolver {
                 }
             }
         }
+    }
+
+    private static func firstProfileToken(of camera: Camera, password: String) async throws -> String {
+        let probed = try await probe(address: camera.address, username: camera.username, password: password)
+        if let token = probed.selectedProfile ?? probed.profiles.first?.token, !token.isEmpty { return token }
+        throw failure(nil, "The camera offers no video profile.")
     }
 
     // MARK: - One request

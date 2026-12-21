@@ -27,7 +27,7 @@ struct OnvifViewerApp: App {
                         .padding()
                 }
             }
-            .frame(minWidth: 640, minHeight: 400)
+            .frame(minWidth: 420, minHeight: 400)
         }
         .defaultSize(width: 900, height: 600)
     }
