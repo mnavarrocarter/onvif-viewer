@@ -10,6 +10,7 @@ mod library_store;
 mod ptz;
 mod recorder;
 mod settings;
+mod sidebar;
 mod stream;
 #[cfg(test)]
 mod testing;
@@ -29,6 +30,7 @@ use grid_layout::{GRID_MARGIN, GRID_SPACING};
 use keyring_secrets::KeyringSecrets;
 use library::Library;
 use library_store::{LibraryStore, start_store_worker};
+use sidebar::Sidebar;
 use viewer_core::storage::PersistentStore;
 
 const APP_ID: &str = "io.github.onvif_viewer.OnvifViewer";
@@ -99,7 +101,16 @@ fn build_ui(app: &Application) {
     let add = gtk::Button::with_label("Add Camera");
     add.set_visible(false);
     add.set_sensitive(false);
+    let sidebar = Sidebar::new();
+    let weak = Rc::downgrade(&sidebar);
+    stack.connect_visible_child_name_notify(move |stack| {
+        if let Some(sidebar) = weak.upgrade() {
+            sidebar.set_page(stack.visible_child_name().as_deref());
+        }
+    });
+    sidebar.set_page(stack.visible_child_name().as_deref());
     let header = adw::HeaderBar::new();
+    header.pack_start(&sidebar.toggle);
     header.pack_start(&add);
     let menu = gtk::gio::Menu::new();
     #[cfg(feature = "lan-viewer")]
@@ -115,7 +126,8 @@ fn build_ui(app: &Application) {
     layout.add_top_bar(&header);
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&stack));
-    layout.set_content(Some(&toasts));
+    sidebar.split.set_content(Some(&toasts));
+    layout.set_content(Some(&sidebar.split));
     let window = ApplicationWindow::builder()
         .application(app)
         .title("ONVIF Viewer")
@@ -123,6 +135,14 @@ fn build_ui(app: &Application) {
         .default_height(600)
         .content(&layout)
         .build();
+    // A narrow window floats the sidebar over the grid.
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        f64::from(sidebar::OVERLAY_BELOW - 1),
+        adw::LengthUnit::Px,
+    ));
+    narrow.add_setter(&sidebar.split, "collapsed", Some(&true.to_value()));
+    window.add_breakpoint(narrow);
     let about = gtk::gio::SimpleAction::new("about", None);
     let parent = window.downgrade();
     about.connect_activate(move |_, _| {
@@ -138,6 +158,15 @@ fn build_ui(app: &Application) {
         }
     });
     window.add_action(&about);
+    let toggle_sidebar = gtk::gio::SimpleAction::new("toggle-sidebar", None);
+    let weak = Rc::downgrade(&sidebar);
+    toggle_sidebar.connect_activate(move |_, _| {
+        if let Some(sidebar) = weak.upgrade() {
+            sidebar.toggle();
+        }
+    });
+    window.add_action(&toggle_sidebar);
+    app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
     #[cfg(feature = "lan-viewer")]
     let (web, web_startup) = web_server::controller::Controller::start(Box::new(KeyringSecrets));
     let library = Rc::new(Library {
@@ -150,6 +179,7 @@ fn build_ui(app: &Application) {
         layout_pending: Cell::new(false),
         layout_size: Cell::new((0, 0)),
         toasts,
+        sidebar: Rc::clone(&sidebar),
         header_add: add.downgrade(),
         #[cfg(feature = "lan-viewer")]
         web,
@@ -167,6 +197,12 @@ fn build_ui(app: &Application) {
         load_status,
         load_retry: load_retry.clone(),
         empty_add: empty_add.clone(),
+    });
+    let weak = Rc::downgrade(&library);
+    sidebar.connect_select(move |id| {
+        if let Some(library) = weak.upgrade() {
+            library.open_camera(id);
+        }
     });
     #[cfg(feature = "lan-viewer")]
     {

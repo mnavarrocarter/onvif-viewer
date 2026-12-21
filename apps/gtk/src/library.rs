@@ -14,6 +14,7 @@ use crate::grid_layout::{GRID_MARGIN, grid_layout, source_ratio};
 use crate::library_store::{
     Answer, LibraryStore, Reply, StoreRequest, StoreResult, await_store, failed_operation,
 };
+use crate::sidebar::Sidebar;
 use crate::{feed, grid_playback, ptz, settings, stream};
 use viewer_core::storage::Source;
 #[cfg(feature = "lan-viewer")]
@@ -97,6 +98,7 @@ pub(crate) struct Library {
     pub(crate) layout_pending: Cell<bool>,
     pub(crate) layout_size: Cell<(u32, i32)>,
     pub(crate) toasts: adw::ToastOverlay,
+    pub(crate) sidebar: Rc<Sidebar>,
     pub(crate) header_add: glib::WeakRef<gtk::Button>,
     #[cfg(feature = "lan-viewer")]
     pub(crate) web: controller::Controller,
@@ -302,6 +304,7 @@ impl Library {
         for tile in removed {
             self.close_tile(&tile);
         }
+        self.sidebar.set_cameras(&sources);
         if let Some(button) = self.header_add.upgrade() {
             button.set_visible(!sources.is_empty());
         }
@@ -698,6 +701,14 @@ impl Library {
         let windows = feeds.entry(camera.id).or_default();
         windows.retain(|window| window.upgrade().is_some());
         windows.push(feed.downgrade());
+    }
+
+    /// Opens a camera as if its tile had been clicked.
+    pub(crate) fn open_camera(self: &Rc<Self>, id: u64) {
+        let tile = self.tiles.borrow().get(&id).cloned();
+        if let Some(tile) = tile {
+            self.open_full_screen(&tile);
+        }
     }
 
     /// Shows a tile's camera full screen in the main window, in place of the
