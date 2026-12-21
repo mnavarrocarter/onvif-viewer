@@ -26,7 +26,8 @@ fn c_compiler() -> Option<String> {
         .map(|_| candidate)
 }
 
-/// Where the library is built: the profile directory this test runs from.
+/// Where the library is built: the `debug` or `release` directory of the
+/// target directory, matching how `cargo test` itself was built.
 struct Build {
     target_dir: PathBuf,
     profile_dir: PathBuf,
@@ -35,20 +36,27 @@ struct Build {
 
 impl Build {
     fn locate() -> Self {
-        let exe = std::env::current_exe().unwrap();
-        let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-        let target_dir = profile_dir.parent().unwrap().to_path_buf();
-        // The profile directory is named after the profile, except that `dev`
-        // builds go to `debug`.
-        let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
-            Some("debug") | None => "dev",
-            Some(name) => name,
-        }
-        .to_owned();
+        // Cargo gives integration tests a scratch directory inside the target
+        // directory. The test executable itself is no guide: newer Cargo
+        // keeps it in a separate build directory (`target/debug/build/...`)
+        // that is not the profile directory.
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        // `cargo test` builds with the `test` profile, which inherits from
+        // `dev`, or from `release` for `cargo test --release`. Both put their
+        // output in `debug` and `release`.
+        let (profile, dir) = if cfg!(debug_assertions) {
+            ("dev", "debug")
+        } else {
+            ("release", "release")
+        };
+        let profile_dir = target_dir.join(dir);
         Self {
             target_dir,
             profile_dir,
-            profile,
+            profile: profile.to_owned(),
         }
     }
 
@@ -74,8 +82,11 @@ impl Build {
     /// The system libraries the static library needs at link time (SQLite on
     /// Linux, frameworks on macOS), as the Rust compiler reports them.
     fn native_static_libs(&self) -> Vec<String> {
+        // No colour: CI sets `CARGO_TERM_COLOR=always`, and the escape code
+        // after the last flag would become part of it.
         let output = self
             .cargo("rustc")
+            .args(["--color", "never"])
             .args(["--lib", "--", "--print=native-static-libs"])
             .output()
             .unwrap();
