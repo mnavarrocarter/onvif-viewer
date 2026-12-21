@@ -29,6 +29,8 @@ struct SidebarView: View {
         case .camera(let id): if let camera = cameras.first(where: { $0.id == id }) { activate(camera) }
         case nil: break
         }
+        // A cancelled `Stop recording?` leaves the page, and so the highlight, where it was.
+        cursor = pageRow
     }
 
     var body: some View {
@@ -36,12 +38,12 @@ struct SidebarView: View {
             Label("All Cameras", systemImage: "square.grid.2x2")
                 .tag(Row.all)
                 .contentShape(Rectangle())
-                .onTapGesture { cursor = .all; activateAll() }
+                .onTapGesture { activateAll(); cursor = pageRow }
             ForEach(cameras) { camera in
-                CameraRow(camera: camera, indicator: grid.indicator(for: camera))
+                CameraRow(camera: camera, indicator: grid.indicator(for: camera), recording: grid.isRecording(camera))
                     .tag(Row.camera(camera.id))
                     .contentShape(Rectangle())
-                    .onTapGesture { cursor = .camera(camera.id); activate(camera) }
+                    .onTapGesture { activate(camera); cursor = pageRow }
             }
         }
         .listStyle(.sidebar)
@@ -58,6 +60,7 @@ struct SidebarView: View {
 private struct CameraRow: View {
     let camera: Camera
     let indicator: StatusIndicator
+    let recording: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -65,6 +68,7 @@ private struct CameraRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
+            if recording { RecordingDot() }
             Circle()
                 .fill(indicator.color)
                 .frame(width: 8, height: 8)

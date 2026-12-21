@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct OnvifViewerApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     init() {
         // `--check-core` proves the app is linked to the Rust core and exits;
         // CI runs it on the built app.

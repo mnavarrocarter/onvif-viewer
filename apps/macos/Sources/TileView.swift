@@ -6,6 +6,7 @@ struct TileView: View {
     @ObservedObject var tile: TileModel
     @ObservedObject var player: PlayerModel
     @ObservedObject var input: SurfaceInput
+    @ObservedObject var capture: SurfaceCapture
     let width: CGFloat
     let height: CGFloat
     let expand: () -> Void
@@ -16,6 +17,7 @@ struct TileView: View {
         self.tile = tile
         self.player = tile.player
         self.input = tile.input
+        self.capture = tile.player.capture
         self.width = width
         self.height = height
         self.expand = expand
@@ -23,7 +25,7 @@ struct TileView: View {
 
     var body: some View {
         ZStack {
-            VideoArea(tile: tile, player: player, input: input, controlsHeight: controlsHeight, focus: $focus, expand: expand)
+            VideoArea(tile: tile, player: player, input: input, capture: capture, controlsHeight: controlsHeight, focus: $focus, expand: expand)
             ZoomBadge(input: input, renderer: player.renderer, declaredAspect: tile.camera.tileRatio)
             SurfaceToast(input: input)
             VStack {
@@ -58,6 +60,7 @@ struct TileView: View {
             }
             Spacer()
             PtzToggleButton(input: input) { focus = .video }
+            CaptureControls(capture: capture)
             Button(action: expand) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                 .help("Expand")
                 .accessibilityLabel("Expand")
@@ -80,6 +83,7 @@ private struct VideoArea: View {
     @ObservedObject var tile: TileModel
     @ObservedObject var player: PlayerModel
     @ObservedObject var input: SurfaceInput
+    @ObservedObject var capture: SurfaceCapture
     let controlsHeight: CGFloat
     var focus: FocusState<SurfaceFocus?>.Binding
     let expand: () -> Void
@@ -91,7 +95,7 @@ private struct VideoArea: View {
                 controlsHeight: controlsHeight)
             StatusOverlay(state: player.state)
         }
-        .overlay(alignment: .topLeading) { CameraNameLabel(text: CameraTitle.title(for: tile.camera)) }
+        .overlay(alignment: .topLeading) { CameraNameLabel(text: CameraTitle.title(for: tile.camera), recording: capture.isRecordingMarked) }
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0).onEnded { drag in

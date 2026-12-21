@@ -47,12 +47,39 @@ final class GridModel: ObservableObject {
         return StatusIndicator.of(camera: camera, tile: tile(for: camera.id)?.state ?? .stopped, viewState: viewState)
     }
 
+    /// Whether any surface of the camera is starting, recording or saving a recording:
+    /// the red dot of its sidebar row.
+    func isRecording(_ camera: Camera) -> Bool {
+        if tile(for: camera.id)?.player.capture.isRecordingMarked == true { return true }
+        if case .expanded(camera.id) = page { return expandedPlayer?.capture.isRecordingMarked == true }
+        return false
+    }
+
+    /// A request to leave the expanded view that waits for the user's answer to
+    /// `Stop recording?`.
+    struct PendingLeave: Identifiable {
+        let id = UUID()
+        let proceed: () -> Void
+    }
+
+    @Published var pendingLeave: PendingLeave?
+
+    /// Runs `action`, which leaves the expanded view, after asking when it records.
+    private func leavingExpanded(_ action: @escaping () -> Void) {
+        if expandedPlayer?.capture.recording.needsLeaveConfirmation == true {
+            pendingLeave = PendingLeave(proceed: action)
+        } else {
+            action()
+        }
+    }
+
     // MARK: Library
 
     /// Follows the library: new cameras get a tile, removed ones lose it (and
     /// their expanded view closes). A camera saved with changes restarts what played.
     func sync(cameras new: [Camera]) {
         cameras = new
+        pendingLeave = nil
         var next: [TileModel] = []
         for camera in new {
             if let existing = tile(for: camera.id) {
@@ -95,9 +122,10 @@ final class GridModel: ObservableObject {
         return try await model.makeConfig(camera)
     }
 
-    private func makeTile(_ camera: Camera) -> TileModel {
-        let tile = TileModel(camera: camera, openPtz: ptzOpener(), makeConfig: { [weak self] in try await Self.config(self, for: $0) })
+    private func makeTile(_ camera: Camera, capture: SurfaceCapture? = nil) -> TileModel {
+        let tile = TileModel(camera: camera, openPtz: ptzOpener(), capture: capture, makeConfig: { [weak self] in try await Self.config(self, for: $0) })
         tile.onChange = { [weak self] in self?.objectWillChange.send() }
+        tile.player.capture.onChange = { [weak self] in self?.objectWillChange.send() }
         // At most one tile's toggle is on.
         tile.input.onTurnedOn = { [weak self, id = tile.id] in
             self?.tiles.filter { $0.id != id }.forEach { $0.input.setOn(false) }
@@ -109,8 +137,8 @@ final class GridModel: ObservableObject {
     private func replace(_ old: TileModel, with camera: Camera) -> TileModel {
         let wasPlaying = old.isCovered ? old.wasPlaying : old.state.wantsPlayback
         let covered = old.isCovered
-        old.shutdown()
-        let tile = makeTile(camera)
+        old.shutdown(keepingCapture: true)
+        let tile = makeTile(camera, capture: old.player.capture)
         if covered {
             tile.cover()
             // The old tile's wish carries over to when the view closes.
@@ -129,18 +157,30 @@ final class GridModel: ObservableObject {
     func expand(_ id: UInt64) {
         guard let camera = cameras.first(where: { $0.id == id }) else { return }
         if case .expanded(id) = page { return }
-        openExpanded(camera, replacing: false)
+        if case .expanded = page {
+            leavingExpanded { [weak self] in
+                // The camera may have changed or gone while the question was open.
+                guard let self, let camera = self.cameras.first(where: { $0.id == id }) else { return }
+                self.openExpanded(camera, replacing: false)
+            }
+        } else {
+            openExpanded(camera, replacing: false)
+        }
     }
 
     private func openExpanded(_ camera: Camera, replacing sameCamera: Bool) {
         let previousID: UInt64? = { if case .expanded(let id) = page { return id } else { return nil } }()
         let previousPlayer = expandedPlayer
-        let player = PlayerModel(camera: camera) { [weak self] in try await Self.config(self, for: camera) }
+        // A saved camera change takes the view's capture over, so a recording goes on.
+        let player = PlayerModel(camera: camera, capture: sameCamera ? previousPlayer?.capture : nil) {
+            [weak self] in try await Self.config(self, for: camera)
+        }
         player.onStateChange = { [weak self] _ in self?.objectWillChange.send() }
         // Any view opening turns every tile's toggle off; the new view's starts off.
         for tile in tiles { tile.input.setOn(false) }
         let previousInput = expandedInput
         expandedInput = SurfaceInput(camera: camera, open: ptzOpener())
+        player.capture.onChange = { [weak self] in self?.objectWillChange.send() }
         // Open the new view first.
         tile(for: camera.id)?.cover()
         player.play()
@@ -149,7 +189,7 @@ final class GridModel: ObservableObject {
         setGrid(showing: false)
         // Then close the old one.
         previousPlayer?.onStateChange = nil
-        previousPlayer?.stop()
+        if sameCamera { previousPlayer?.stop() } else { previousPlayer?.close() }
         previousInput?.shutdown()
         if let previousID, !sameCamera || previousID != camera.id {
             tile(for: previousID)?.uncover()
@@ -157,13 +197,14 @@ final class GridModel: ObservableObject {
     }
 
     /// Back to the grid (also All Cameras, Esc, or the camera being removed).
-    func showGrid() { leaveExpanded() }
+    func showGrid() { leavingExpanded { [weak self] in self?.leaveExpanded() } }
 
     private func leaveExpanded() {
+        pendingLeave = nil
         guard case .expanded(let id) = page else { return }
         let player = expandedPlayer
         player?.onStateChange = nil
-        player?.stop()
+        player?.close()
         expandedPlayer = nil
         expandedInput?.shutdown()
         expandedInput = nil
@@ -175,7 +216,7 @@ final class GridModel: ObservableObject {
     /// The Loading page replaces everything: close all streams and views.
     func closeAll() {
         leaveExpanded()
-        for tile in tiles { tile.stop() }
+        for tile in tiles { tile.closeSurface() }
     }
 
     func setWindowVisible(_ visible: Bool) {

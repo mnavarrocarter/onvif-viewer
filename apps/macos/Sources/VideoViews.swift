@@ -258,14 +258,18 @@ struct StatusOverlay: View {
 /// A camera's name over its video, with a status dot for the stream.
 struct CameraNameLabel: View {
     let text: String
+    var recording = false
 
     var body: some View {
-        Text(text)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .foregroundStyle(.white)
-            .shadow(radius: 2)
-            .padding(10)
+        HStack(spacing: 6) {
+            if recording { RecordingDot() }
+            Text(text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .foregroundStyle(.white)
+        .shadow(radius: 2)
+        .padding(10)
     }
 }
 
@@ -275,8 +279,15 @@ struct CameraNameLabel: View {
 struct ExpandedView: View {
     @ObservedObject var player: PlayerModel
     @ObservedObject var input: SurfaceInput
+    @ObservedObject var capture: SurfaceCapture
     @FocusState private var focus: SurfaceFocus?
     @State private var controlsHeight: CGFloat = 0
+
+    init(player: PlayerModel, input: SurfaceInput) {
+        self.player = player
+        self.input = input
+        self.capture = player.capture
+    }
 
     var body: some View {
         ZStack {
@@ -292,6 +303,7 @@ struct ExpandedView: View {
                 HStack {
                     Spacer()
                     PtzToggleButton(input: input) { focus = .video }
+                    CaptureControls(capture: capture)
                 }
                 .buttonStyle(.borderless)
                 .focused($focus, equals: .controls)
@@ -303,7 +315,9 @@ struct ExpandedView: View {
             }
         }
         .background(.black)
-        .overlay(alignment: .topLeading) { CameraNameLabel(text: CameraTitle.title(for: player.camera)) }
+        .overlay(alignment: .topLeading) {
+            CameraNameLabel(text: CameraTitle.title(for: player.camera), recording: capture.isRecordingMarked)
+        }
         .surfaceKeys(input)
         .onChange(of: focus) { _, focus in
             // The error dialog takes the focus; pan/tilt problems never turn the toggle off.

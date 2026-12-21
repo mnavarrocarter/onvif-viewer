@@ -5,8 +5,15 @@ import SwiftUI
 /// session's events into a `PlaybackState`.
 @MainActor
 final class PlayerModel: ObservableObject {
-    @Published private(set) var state = PlaybackState.stopped
+    @Published private(set) var state = PlaybackState.stopped {
+        // Snapshots and recordings follow the stream: a snapshot in progress is
+        // cancelled when it stops being live.
+        didSet { capture.setLive(state == .live) }
+    }
     let camera: Camera
+    /// This surface's snapshot and recording. A view that replaces another after a
+    /// saved camera change takes over its capture, so a recording goes on.
+    let capture: SurfaceCapture
     /// Called on the main actor after every change of `state`.
     var onStateChange: ((PlaybackState) -> Void)?
     let renderer = VideoRenderer()
@@ -18,9 +25,15 @@ final class PlayerModel: ObservableObject {
     /// The pending address lookup and session start of the current play request.
     private var playTask: Task<Void, Never>?
 
-    init(camera: Camera, makeConfig: @escaping () async throws -> StreamSession.Config) {
+    init(camera: Camera, capture: SurfaceCapture? = nil,
+         makeConfig: @escaping () async throws -> StreamSession.Config) {
         self.camera = camera
         self.makeConfig = makeConfig
+        self.capture = capture ?? SurfaceCapture()
+        let renderer = self.renderer
+        self.capture.bind(
+            SurfaceCapture.Source(
+                name: camera.name, makeConfig: makeConfig, picture: { renderer.latestPicture }))
     }
 
     /// Starts (or restarts, resetting the backoff) playback.
@@ -73,6 +86,13 @@ final class PlayerModel: ObservableObject {
         playTask = nil
         closeSession()
         transition(.stop)
+    }
+
+    /// The surface closes for good: stops the stream and finalizes its recording in
+    /// the background (a plain `stop()` leaves a recording running).
+    func close() {
+        stop()
+        capture.close()
     }
 
     /// Closes the stream of a playing tile that stayed out of view. The user's
