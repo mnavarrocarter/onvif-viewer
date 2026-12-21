@@ -1,3 +1,5 @@
 /ONVIFViewer.xcodeproj/
 /build/
 /Sources/Info.plist
+/auto.key
+/auto.crt

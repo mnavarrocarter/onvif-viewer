@@ -1,0 +1,98 @@
+import Foundation
+import SwiftUI
+
+/// Plays one camera: owns the stream session and the renderer, and turns the
+/// session's events into a `PlaybackState`.
+@MainActor
+final class PlayerModel: ObservableObject {
+    @Published private(set) var state = PlaybackState.stopped
+    let camera: Camera
+    let renderer = VideoRenderer()
+
+    private let makeConfig: () async throws -> StreamSession.Config
+    nonisolated(unsafe) private var session: StreamSession?
+    /// Identifies the current play request; events of older ones are ignored.
+    private var generation = 0
+    /// The pending address lookup and session start of the current play request.
+    private var playTask: Task<Void, Never>?
+
+    init(camera: Camera, makeConfig: @escaping () async throws -> StreamSession.Config) {
+        self.camera = camera
+        self.makeConfig = makeConfig
+    }
+
+    /// Starts (or restarts, resetting the backoff) playback.
+    func play() {
+        closeSession()
+        generation += 1
+        playTask?.cancel()
+        let generation = generation
+        transition(.play)
+        playTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let config = try await makeConfig()
+                guard generation == self.generation else { return }
+                let handlers = StreamSession.Handlers(
+                    onStatus: { [weak self] event in
+                        Self.onMain { self?.apply(.stream(event), generation: generation) }
+                    },
+                    onFirstPicture: { [weak self] in
+                        Self.onMain { self?.apply(.firstPicture, generation: generation) }
+                    },
+                    onDecoderUnavailable: { [weak self] message in
+                        Self.onMain { self?.apply(.decoderUnavailable(message), generation: generation) }
+                    })
+                session = try StreamSession(config: config, renderer: renderer, handlers: handlers)
+            } catch {
+                guard generation == self.generation else { return }
+                state = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Events keep the order they were sent in: a main-queue block, unlike a
+    /// `Task`, runs in FIFO order.
+    private nonisolated static func onMain(_ body: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async { MainActor.assumeIsolated(body) }
+    }
+
+    deinit {
+        // Never block the main thread on the stream's stop.
+        guard let session else { return }
+        session.detach()
+        DispatchQueue.global(qos: .userInitiated).async { session.stop() }
+    }
+
+    func stop() {
+        generation += 1
+        playTask?.cancel()
+        playTask = nil
+        closeSession()
+        transition(.stop)
+    }
+
+    private func apply(_ event: PlaybackState.Event, generation: Int) {
+        guard generation == self.generation else { return }
+        transition(event)
+        if case .error = state { closeSession() }
+    }
+
+    private func transition(_ event: PlaybackState.Event) {
+        let previous = state
+        let next = previous.reduced(by: event)
+        if next != previous { state = next }
+        // Every state but live drops the picture.
+        if previous == .live && next != .live { renderer.clear() }
+    }
+
+    /// Detaches the session from the view at once, then stops it off the main
+    /// thread: `viewer_stream_stop` waits for a running callback.
+    private func closeSession() {
+        guard let session else { return }
+        self.session = nil
+        session.detach()
+        renderer.clear()
+        DispatchQueue.global(qos: .userInitiated).async { session.stop() }
+    }
+}

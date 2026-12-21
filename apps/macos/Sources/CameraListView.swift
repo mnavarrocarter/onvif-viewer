@@ -3,10 +3,17 @@ import SwiftUI
 /// The saved cameras, one row each in library order.
 struct CameraListView: View {
     let cameras: [Camera]
+    /// Called when the user opens a camera (double click, or Return).
+    var onOpen: (Camera) -> Void = { _ in }
 
     var body: some View {
         List(cameras) { camera in
             CameraRow(camera: camera)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { onOpen(camera) }
+                .contextMenu { Button("Open") { onOpen(camera) } }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(named: "Open") { onOpen(camera) }
         }
     }
 }

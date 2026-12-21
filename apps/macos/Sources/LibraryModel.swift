@@ -62,6 +62,14 @@ final class LibraryModel: ObservableObject {
         }
     }
 
+    /// What a player needs to start `camera`'s stream. Reads the Keychain, so
+    /// it runs off the main thread.
+    func streamConfig(for camera: Camera) async throws -> StreamSession.Config {
+        guard let library else { throw ViewerError(status: -1, message: "The camera library is not open.") }
+        let password = camera.needsCredentials ? "" : try await Task.detached { try library.password(forCameraID: camera.id) }.value
+        return try await StreamSource.config(for: camera, password: password)
+    }
+
     /// Saves a camera and shows the library again. Throws the core's message
     /// when the save fails; the sheet shows it. Once the camera is saved the
     /// call succeeds even if reading the library back fails, so the user
@@ -69,7 +77,7 @@ final class LibraryModel: ObservableObject {
     /// with Retry.
     func add(_ camera: NewCamera) async throws {
         guard let library else { throw ViewerError(status: -1, message: "The camera library is not open.") }
-        try await Task.detached { try library.add(camera) }.value
+        _ = try await Task.detached { try library.add(camera) }.value
         do {
             cameras = try await Task.detached { try library.list() }.value
         } catch {

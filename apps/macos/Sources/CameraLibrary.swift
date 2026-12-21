@@ -100,6 +100,24 @@ final class CameraLibrary: @unchecked Sendable {
         return id
     }
 
+    /// The saved password of a camera, for starting its stream. The `Camera`
+    /// value does not carry it. The core's list reads every camera's password
+    /// from the Keychain, so this costs one read per saved camera (a
+    /// single-camera lookup in the ABI would avoid that).
+    func password(forCameraID id: UInt64) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        var list: OpaquePointer?
+        try ViewerError.check(viewer_library_list(handle, &list))
+        defer { viewer_camera_list_free(list) }
+        for index in 0..<viewer_camera_list_len(list) {
+            if let camera = viewer_camera_list_get(list, index), camera.pointee.id == id {
+                return string(camera.pointee.password)
+            }
+        }
+        throw ViewerError(status: -1, message: "The camera is no longer in the library.")
+    }
+
     /// Removes a camera and its password. A missing camera is not an error.
     func remove(id: UInt64) throws {
         lock.lock()
