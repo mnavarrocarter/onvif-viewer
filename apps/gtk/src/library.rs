@@ -66,6 +66,18 @@ pub(crate) struct Tile {
 }
 
 impl Tile {
+    /// Zooms or steers the camera with a key, while this tile's toggle is on.
+    fn handle_key(
+        &self,
+        key: gtk::gdk::Key,
+        modifiers: gtk::gdk::ModifierType,
+        pressed: bool,
+    ) -> bool {
+        self.playback
+            .zoom()
+            .handle_surface_key(&self.ptz, key, modifiers, pressed)
+    }
+
     fn update_play_button(&self) {
         let playing = self.playback.is_playing();
         self.play.set_icon_name(if playing {
@@ -167,7 +179,11 @@ impl Library {
 
     /// Arrow keys steer the tile whose pan/tilt control is on, while the
     /// grid has the keyboard focus. Returns whether a tile took the key.
-    pub(crate) fn handle_key_press(self: &Rc<Self>, key: gtk::gdk::Key) -> bool {
+    pub(crate) fn handle_key_press(
+        self: &Rc<Self>,
+        key: gtk::gdk::Key,
+        modifiers: gtk::gdk::ModifierType,
+    ) -> bool {
         let Some(window) = self.window.upgrade() else {
             return false;
         };
@@ -179,7 +195,7 @@ impl Library {
                 self.request_leave_full_screen();
                 return true;
             }
-            return full_screen.view.handle_key(key, true);
+            return full_screen.view.handle_key(key, modifiers, true);
         }
         window.is_active()
             && self.grid_has_key_focus(&window)
@@ -187,15 +203,17 @@ impl Library {
                 .tiles
                 .borrow()
                 .values()
-                .any(|tile| tile.ptz.handle_key(key, true))
+                .any(|tile| tile.handle_key(key, modifiers, true))
     }
 
     pub(crate) fn handle_key_release(&self, key: gtk::gdk::Key) {
         if let Some(full_screen) = &*self.full_screen.borrow() {
-            full_screen.view.handle_key(key, false);
+            full_screen
+                .view
+                .handle_key(key, gtk::gdk::ModifierType::empty(), false);
         }
         for tile in self.tiles.borrow().values() {
-            tile.ptz.handle_key(key, false);
+            tile.handle_key(key, gtk::gdk::ModifierType::empty(), false);
         }
     }
 
@@ -361,6 +379,7 @@ impl Library {
             },
         );
         let ptz_button = ptz.button();
+        playback.zoom().bind_toggle(&ptz_button);
         let weak = Rc::downgrade(self);
         let weak_ptz = Rc::downgrade(&ptz);
         ptz_button.connect_toggled(move |button| {
@@ -545,6 +564,10 @@ impl Library {
             let (Some(library), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) else {
                 return;
             };
+            // With the toggle on, the video takes clicks and drags for zoom.
+            if tile.ptz.button().is_active() {
+                return;
+            }
             library.open_full_screen(&tile);
         });
         video.add_controller(gesture);
@@ -553,6 +576,9 @@ impl Library {
 
     fn update_tile(self: &Rc<Self>, tile: &Rc<Tile>, source: &Source) {
         tile.widget.set_ratio(source_ratio(source));
+        tile.playback
+            .zoom()
+            .set_declared_aspect(f64::from(source_ratio(source)));
         if source.invalid_address {
             tile.title
                 .set_text(&format!("{} — Invalid address", source.name));
