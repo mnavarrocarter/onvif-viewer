@@ -8,9 +8,9 @@ use gst::prelude::*;
 use gstreamer as gst;
 
 use crate::capture::Capture;
-use crate::reconnect::{self, Backoff, StartError};
 use crate::storage::Source;
 use crate::stream::{self, Connecting, Connection, PlayerOptions, ProfileChoice};
+use viewer_core::reconnect::{self, Backoff, StartError};
 /// A playing tile that stays out of view this long, scrolled away or with
 /// its window minimized, stops streaming until it is seen again, unless its
 /// sound can be heard.
