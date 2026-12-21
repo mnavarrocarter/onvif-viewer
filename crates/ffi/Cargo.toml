@@ -11,8 +11,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 viewer-core = { path = "../core" }
+# The camera library speaks in ONVIF profiles.
+onvif = { path = "../onvif" }
 
 [dev-dependencies]
 # Only the header drift test uses cbindgen, as a library, so contributors need
 # no separate install. Its command line front end (clap) stays off.
 cbindgen = { version = "0.29", default-features = false }
+tempfile = "3"

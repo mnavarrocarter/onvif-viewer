@@ -31,6 +31,8 @@
 //!   its matching `viewer_*_free` function in its documentation, and memory
 //!   from this library must only be released by that function, never with the
 //!   caller's `free`.
+//! * **Camera library.** The `library` module holds the camera library and the
+//!   credential hand-off to the host's secret store.
 //! * **Handles.** Opaque pointers are created by a `viewer_*_new` function
 //!   and released exactly once by the matching `viewer_*_free`, which accepts
 //!   NULL. A handle is not thread safe: use it from one thread at a time.
@@ -41,6 +43,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use viewer_core::reconnect::Backoff;
+
+mod library;
+pub use library::*;
 
 /// The version of this C ABI. See crates/ffi/README.md for when it changes.
 pub const VIEWER_ABI_VERSION: u32 = 1;
@@ -66,6 +71,9 @@ pub enum ViewerStatus {
     /// Rust code panicked. The panic was contained; the handle involved
     /// should be freed and not used again.
     Panic = 3,
+    /// The camera library or the host's secret store failed; the message from
+    /// `viewer_last_error` says why.
+    Storage = 4,
 }
 
 thread_local! {
@@ -87,19 +95,20 @@ fn clear_last_error() {
     let _ = LAST_ERROR.try_with(|slot| *slot.borrow_mut() = None);
 }
 
-/// A failure to report to the caller.
-struct Failure(ViewerStatus, &'static str);
+/// A failure to report to the caller. The message is a literal unless the
+/// failure comes from a lower layer, which supplies its own text.
+struct Failure<M = &'static str>(ViewerStatus, M);
 
 /// Runs `body` so that no panic escapes, and turns its result into a status
 /// with the last-error message set to match.
-fn guard(body: impl FnOnce() -> Result<(), Failure>) -> ViewerStatus {
+fn guard<M: AsRef<str>>(body: impl FnOnce() -> Result<(), Failure<M>>) -> ViewerStatus {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => {
             clear_last_error();
             ViewerStatus::Ok
         }
         Ok(Err(Failure(status, message))) => {
-            set_last_error(message);
+            set_last_error(message.as_ref());
             status
         }
         Err(payload) => {
@@ -238,14 +247,14 @@ mod tests {
 
     #[test]
     fn panics_become_a_status_and_an_error_message() {
-        let status = guard(|| panic!("boom"));
+        let status = guard::<&str>(|| panic!("boom"));
         assert_eq!(status, ViewerStatus::Panic);
         assert_eq!(last_error().as_deref(), Some("panic in viewer-ffi: boom"));
     }
 
     #[test]
     fn formatted_panics_keep_their_message() {
-        let status = guard(|| panic!("{}", String::from("formatted")));
+        let status = guard::<&str>(|| panic!("{}", String::from("formatted")));
         assert_eq!(status, ViewerStatus::Panic);
         assert_eq!(
             last_error().as_deref(),

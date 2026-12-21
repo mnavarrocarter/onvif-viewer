@@ -25,7 +25,8 @@ style = "type"
 documentation = true
 documentation_style = "c99"
 line_endings = "LF"
-sys_includes = ["stdint.h"]
+sys_includes = ["stdint.h", "stdbool.h", "stddef.h"]
+usize_is_size_t = true
 
 [export]
 include = []

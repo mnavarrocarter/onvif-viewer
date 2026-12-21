@@ -132,7 +132,10 @@ impl PersistentStore {
         Self::open_at(&base.join("onvif-viewer"), secrets)
     }
 
-    fn open_at(dir: &Path, secrets: Box<dyn SecretStore>) -> Result<Self, StorageError> {
+    /// Opens the library in `dir`, creating it if needed, keeping passwords in
+    /// `secrets`. Frontends that are told where their data lives, such as the
+    /// native apps behind the C ABI, use this instead of [`Self::open`].
+    pub fn open_at(dir: &Path, secrets: Box<dyn SecretStore>) -> Result<Self, StorageError> {
         Self::create_private_dir(dir)?;
         let lock_path = dir.join("library.lock");
         let lock = Self::lock(&lock_path)?;
