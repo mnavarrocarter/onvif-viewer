@@ -198,6 +198,68 @@ typedef int32_t ViewerStreamErrorCode;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// Where a recording is.
+enum ViewerRecordingState
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // No recording has been started on this session.
+  VIEWER_RECORDING_STATE_IDLE = 0,
+  // The file exists and the recording is waiting for the next keyframe that
+  // comes with codec parameters. Nothing has been written yet.
+  VIEWER_RECORDING_STATE_WAITING = 1,
+  // Pictures are being written to `path`. As an event: the first picture was
+  // written to this file.
+  VIEWER_RECORDING_STATE_RECORDING = 2,
+  // Event only: the file at `path` is complete, because the codec
+  // parameters changed. `VIEWER_RECORDING_STATE_RECORDING` follows with the
+  // new file, or `VIEWER_RECORDING_STATE_FAILED` if that file could not be
+  // started.
+  VIEWER_RECORDING_STATE_FILE_FINISHED = 3,
+  // The recording ended and its file is complete. As an event, it means the
+  // session ended while recording; `viewer_stream_stop_recording` reports
+  // this state in its out-parameter and sends no event.
+  VIEWER_RECORDING_STATE_STOPPED = 4,
+  // The recording ended because of an error, described by `error_code` and
+  // `message`. After a failed write (`VIEWER_RECORDING_ERROR_CODE_IO`) the
+  // file is left as it was, playable up to its last complete cluster but
+  // without Cues or Duration; after any other failure it is completed. A
+  // file with nothing in it is removed. A new recording can be started.
+  VIEWER_RECORDING_STATE_FAILED = 5,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ViewerRecordingState ViewerRecordingState;
+#else
+typedef int32_t ViewerRecordingState;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// Why a recording failed, or `VIEWER_RECORDING_ERROR_CODE_NONE`.
+enum ViewerRecordingErrorCode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Not a failure.
+  VIEWER_RECORDING_ERROR_CODE_NONE = 0,
+  // The file could not be created, written or finished, such as when the
+  // disk is full.
+  VIEWER_RECORDING_ERROR_CODE_IO = 1,
+  // The stream's codec parameters or pictures cannot be stored in a file.
+  VIEWER_RECORDING_ERROR_CODE_UNSUPPORTED = 2,
+  // Any other failure.
+  VIEWER_RECORDING_ERROR_CODE_OTHER = 3,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ViewerRecordingErrorCode ViewerRecordingErrorCode;
+#else
+typedef int32_t ViewerRecordingErrorCode;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // The cameras `viewer_library_list` read, in ascending ID order.
 //
 // Release it with `viewer_camera_list_free`. It holds passwords, so free it
@@ -445,6 +507,47 @@ typedef struct {
   // `viewer_ptz_free`.
   void (*destroy)(void *user_data);
 } ViewerPtzCallbacks;
+
+// Where a recording is and how much has been written. The strings are valid
+// only as long as the function that gave you the struct says: during the
+// callback, or until the next recording call on the same stream handle.
+typedef struct {
+  ViewerRecordingState state;
+  // For the failed state, why; none otherwise.
+  ViewerRecordingErrorCode error_code;
+  // Which file this is about: 0 for the file started first, 1 for the one
+  // after the first change of codec parameters, and so on.
+  uint32_t file_index;
+  // The file as a NUL-terminated UTF-8 string, or NULL when the state is
+  // idle.
+  const char *path;
+  // For the failed state, a message fit to show the user as a NUL-terminated
+  // UTF-8 string; NULL otherwise.
+  const char *message;
+  // Bytes in the file so far. The file grows a few seconds of video at a
+  // time, so while recording this lags the video; it is exact once the file
+  // is finished.
+  uint64_t bytes;
+  // Length of the video in the file so far, in microseconds, from the first
+  // picture written to the latest.
+  uint64_t duration_us;
+} ViewerRecordingStatus;
+
+// Receives recording events. See `ViewerRecordingStatus`.
+typedef void (*ViewerRecordingStatusCallback)(void *user_data, const ViewerRecordingStatus *status);
+
+// What to record. The struct and `path` are only read during
+// `viewer_stream_start_recording`.
+typedef struct {
+  // The file to write, as a NUL-terminated UTF-8 string. Required. Its
+  // folder must exist and the file must not: an existing file is never
+  // overwritten.
+  const char *path;
+  // Passed to `on_status` as its first argument. Not interpreted.
+  void *user_data;
+  // Receives recording events, on the session's thread. May be NULL.
+  ViewerRecordingStatusCallback on_status;
+} ViewerRecordingConfig;
 
 #ifdef __cplusplus
 extern "C" {
@@ -780,6 +883,74 @@ ViewerStatus viewer_ptz_stop(ViewerPtz *ptz);
 //
 // `ptz` must be NULL or a live handle.
 ViewerStatus viewer_ptz_set_arrow(ViewerPtz *ptz, int32_t arrow, uint8_t pressed);
+
+// Starts recording a session to a Matroska file.
+//
+// The file is created now (so a path that cannot be used fails this call),
+// and the first picture is written at the next keyframe that comes with codec
+// parameters, which may be some seconds away; the recording event with the
+// state `VIEWER_RECORDING_STATE_RECORDING` says it happened. Pictures are
+// copied into the file as they are, without decoding. The file starts at time
+// 0 whatever the stream's `pts_us` is. The recording goes on across
+// reconnects, and into a new file if the camera changes its codec parameters.
+//
+// A session records one file at a time. Fails with `VIEWER_STATUS_FAILED`
+// when a recording is already active, when the session has ended, or when
+// the file cannot be created or already exists, and with
+// `VIEWER_STATUS_INVALID_ARGUMENT` for a path that is empty or not UTF-8, or
+// when called from a recording callback. The message is in
+// `viewer_last_error()`.
+//
+// # Safety
+//
+// `stream` must be NULL or a live handle from `viewer_stream_start`, `config`
+// must be NULL or point to a valid struct whose `path` is a NUL-terminated
+// string, and the callback and `user_data` must stay usable until
+// `viewer_stream_stop_recording`, `viewer_stream_stop` or
+// `viewer_stream_free` returns.
+ViewerStatus viewer_stream_start_recording(ViewerStream *stream,
+                                           const ViewerRecordingConfig *config);
+
+// Stops recording, synchronously: when this returns the file is complete
+// (its Segment size, Duration and Cues are written, unless the recording had
+// already failed with an I/O error) and no recording callback runs again. A recording that never got its first keyframe leaves no file.
+// No event is delivered for it; the outcome is in `*out`.
+//
+// `out` may be NULL. Otherwise, on success, it receives the final status of
+// the last file, with the state `VIEWER_RECORDING_STATE_STOPPED`, or
+// `VIEWER_RECORDING_STATE_FAILED` if the recording had already ended with an
+// error. Its strings are valid until the next recording call on this handle,
+// or until the handle is freed. Stopping when nothing is recording is not an
+// error: `*out` then describes how the last recording ended, or is idle.
+//
+// Fails with `VIEWER_STATUS_FAILED`, with the message in
+// `viewer_last_error()`, when the file could not be completed (the recording
+// is over, and `viewer_stream_recording_status` describes the failure), and
+// with `VIEWER_STATUS_INVALID_ARGUMENT` when called from a recording
+// callback. Do not call it from a thread a recording callback is waiting on.
+//
+// # Safety
+//
+// `stream` must be NULL or a live handle from `viewer_stream_start`, and
+// `out` must be NULL or point to memory valid for writing one
+// `ViewerRecordingStatus`.
+ViewerStatus viewer_stream_stop_recording(ViewerStream *stream,
+                                          ViewerRecordingStatus *out);
+
+// Reads where the recording is: the active one, or how the last one ended
+// (`VIEWER_RECORDING_STATE_STOPPED` or `_FAILED`), or idle if none was
+// started. Poll it for the size and length so far.
+//
+// The strings in `*out` are valid until the next recording call on this
+// handle, or until the handle is freed. Fails with
+// `VIEWER_STATUS_INVALID_ARGUMENT` when called from a recording callback.
+//
+// # Safety
+//
+// `stream` must be NULL or a live handle from `viewer_stream_start`, and
+// `out` must be NULL or point to memory valid for writing one
+// `ViewerRecordingStatus`.
+ViewerStatus viewer_stream_recording_status(ViewerStream *stream, ViewerRecordingStatus *out);
 
 #ifdef __cplusplus
 }  // extern "C"

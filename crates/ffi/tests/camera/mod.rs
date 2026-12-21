@@ -26,6 +26,15 @@ pub enum Plan {
     /// Plays the capture over and over, with the sequence numbers and
     /// timestamps continuing, until the client leaves.
     Endless,
+    /// Plays the capture once, then holds the connection for two seconds
+    /// (longer than the capture lasts) before it hangs up, so that the camera
+    /// has not run ahead of the clock when the client connects again.
+    #[allow(dead_code)] // Only tests/recording.rs plays it.
+    Stall,
+    /// Plays the H.265 capture once, then hangs up: a camera that changed its
+    /// codec parameters between two connections.
+    #[allow(dead_code)] // Only tests/recording.rs plays it.
+    BurstH265,
     /// Accepts the connection and never answers.
     Silent,
 }
@@ -122,8 +131,8 @@ fn capture(name: &str) -> Vec<u8> {
 }
 
 /// The RTP packets of the capture: each is a 16-bit length and the packet.
-fn packets() -> Vec<Vec<u8>> {
-    let bytes = capture("h264-idr.rtp");
+fn packets(name: &str) -> Vec<Vec<u8>> {
+    let bytes = capture(name);
     let mut rest = &bytes[..];
     let mut packets = Vec::new();
     while let [high, low, tail @ ..] = rest {
@@ -166,7 +175,12 @@ async fn serve(mut socket: TcpStream, plan: Plan, expected: Option<String>) {
         while matches!(socket.read(&mut sink).await, Ok(n) if n > 0) {}
         return;
     }
-    let sdp = String::from_utf8(capture("h264-idr.sdp")).unwrap();
+    let name = if matches!(plan, Plan::BurstH265) {
+        "h265-idr"
+    } else {
+        "h264-idr"
+    };
+    let sdp = String::from_utf8(capture(&format!("{name}.sdp"))).unwrap();
     let mut buffer = Vec::new();
     loop {
         let end = loop {
@@ -217,16 +231,16 @@ async fn serve(mut socket: TcpStream, plan: Plan, expected: Option<String>) {
             return;
         }
         if method == "PLAY" {
-            play(&mut socket, plan).await;
+            play(&mut socket, plan, name).await;
             return;
         }
     }
 }
 
-async fn play(socket: &mut TcpStream, plan: Plan) {
-    let packets = packets();
+async fn play(socket: &mut TcpStream, plan: Plan, name: &str) {
+    let packets = packets(&format!("{name}.rtp"));
     match plan {
-        Plan::Burst => {
+        Plan::Burst | Plan::BurstH265 => {
             for packet in &packets {
                 if socket.write_all(&interleaved(packet)).await.is_err() {
                     return;
@@ -242,6 +256,14 @@ async fn play(socket: &mut TcpStream, plan: Plan) {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
+        }
+        Plan::Stall => {
+            for packet in &packets {
+                if socket.write_all(&interleaved(packet)).await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
         Plan::Silent => unreachable!("a silent camera never plays"),
     }

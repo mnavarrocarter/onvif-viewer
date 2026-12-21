@@ -52,6 +52,8 @@ mod frames;
 pub use frames::*;
 mod ptz;
 pub use ptz::*;
+mod recorder;
+pub use recorder::*;
 
 /// The version of this C ABI. See crates/ffi/README.md for when it changes.
 pub const VIEWER_ABI_VERSION: u32 = 1;
