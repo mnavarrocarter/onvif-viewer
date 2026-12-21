@@ -153,9 +153,10 @@ fn build_ui(app: &Application) {
         header_add: add.downgrade(),
         #[cfg(feature = "lan-viewer")]
         web,
-        store: LibraryStore::new(start_store_worker(|| {
-            PersistentStore::open(Box::new(KeyringSecrets))
-        })),
+        store: LibraryStore::new(
+            start_store_worker(|| PersistentStore::open(Box::new(KeyringSecrets))),
+            library_store::spawner(),
+        ),
         sources: RefCell::new(Vec::new()),
         feeds: RefCell::new(HashMap::new()),
         tiles: RefCell::new(HashMap::new()),
