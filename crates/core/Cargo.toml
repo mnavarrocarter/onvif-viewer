@@ -11,5 +11,11 @@ tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
+# Linux links the system SQLite (CI and distro packages install it). macOS and
+# Windows have no development copy, so build SQLite from source there; Cargo
+# merges this with the dependency above.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+
 [dev-dependencies]
 tempfile = "3"

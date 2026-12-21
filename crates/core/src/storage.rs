@@ -3,7 +3,6 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -183,7 +182,10 @@ impl PersistentStore {
     // spec asks, and a library folder made by an older version is tightened.
     // Tightening is best-effort: a file system without Unix permissions must
     // not stop the library from loading.
+    #[cfg(unix)]
     fn create_private_dir(dir: &Path) -> Result<(), StorageError> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -195,6 +197,14 @@ impl PersistentStore {
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
         Ok(())
+    }
+
+    // Windows has no mode bits, so the folder gets the access control list of
+    // its parent. `open` still resolves the folder the XDG way; a per-platform
+    // data directory comes with the first frontend that opens the library there.
+    #[cfg(not(unix))]
+    fn create_private_dir(dir: &Path) -> Result<(), StorageError> {
+        fs::create_dir_all(dir).map_err(|_| database_error())
     }
 
     // Every process uses the same advisory lock, including readers, so a secret
@@ -849,6 +859,7 @@ mod tests {
         assert!(!message.contains("private-value"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn library_folder_is_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt;
