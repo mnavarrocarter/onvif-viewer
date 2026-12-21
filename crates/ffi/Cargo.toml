@@ -13,9 +13,19 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 viewer-core = { path = "../core" }
 # The camera library speaks in ONVIF profiles.
 onvif = { path = "../onvif" }
+stream = { path = "../stream" }
+# Only the Matroska writer's SPS reader, to report the picture size; GStreamer
+# stays off.
+recording = { path = "../recording", default-features = false }
+# Each stream session runs a small current-thread runtime of its own.
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+url = "2"
 
 [dev-dependencies]
 # Only the header drift test uses cbindgen, as a library, so contributors need
 # no separate install. Its command line front end (clap) stays off.
 cbindgen = { version = "0.29", default-features = false }
 tempfile = "3"
+# The synthetic camera in tests/camera runs on a runtime of its own.
+base64 = "0.22"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

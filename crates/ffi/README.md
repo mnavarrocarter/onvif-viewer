@@ -118,7 +118,7 @@ viewer_library_free(library);
   Cameras passed to `viewer_library_add` and `viewer_library_update` are
   copied during the call. Free a list as soon as you are done: it holds
   passwords.
-- **Threads.** The library starts no threads and sends no notifications.
+- **Threads.** The camera library starts no threads and sends no notifications.
   Every call, and every secret store callback it triggers, runs synchronously
   on the calling thread, so after a change the app simply lists again. Callbacks
   must not call back into the same library handle, and must not wait for
@@ -135,10 +135,69 @@ viewer_library_free(library);
   `needs_credentials` set and an empty password; pass that flag back unchanged
   when saving other edits, and clear it when saving a new password.
 
+## Streaming encoded frames
+
+`viewer_stream_start` plays an RTSP camera and delivers what it sends to C
+callbacks, without decoding anything: the app gives the encoded pictures to a
+platform decoder (VideoToolbox, Media Foundation) or a recorder. It takes the
+camera's URL and credentials as plain strings, so it needs no other handle.
+
+```c
+static void on_parameters(void *user, const ViewerCodecParameters *p) { /* configure the decoder */ }
+static void on_frame(void *user, const ViewerFrame *f) { /* f->data, f->len, f->pts_us */ }
+static void on_status(void *user, const ViewerStreamStatus *s) { /* show s->state */ }
+
+ViewerStreamConfig config = {.url = "rtsp://192.168.1.10/stream", .username = "admin", .password = "secret"};
+ViewerStreamCallbacks callbacks = {.user_data = app, .on_parameters = on_parameters,
+                                   .on_frame = on_frame, .on_status = on_status};
+ViewerStream *stream = NULL;
+viewer_stream_start(&config, &callbacks, &stream);
+/* ... */
+viewer_stream_stop(stream);   /* no callback runs after this returns */
+viewer_stream_free(stream);
+```
+
+What the callbacks receive:
+
+- **Status** (`ViewerStreamStatus`): `connecting`, `streaming`, `reconnecting`
+  (with `attempt`, `delay_ms`, an error code and a message), `error` and
+  `stopped`. After a failure the session reconnects by itself with the
+  exponential backoff of `viewer_core::reconnect`; only failures that retrying
+  cannot fix, such as rejected credentials, end it with `error`. `stopped` is
+  always the last event, and comes once.
+- **Codec parameters** (`ViewerCodecParameters`): the codec (H.264 or H.265),
+  the picture size when the SPS gives it, and the VPS (H.265 only), SPS and PPS
+  as raw NAL units without start codes. They arrive before the first frame of
+  every connection and again whenever the camera changes them.
+- **Frames** (`ViewerFrame`): one encoded picture each, in Annex-B form (NAL
+  units behind `00 00 00 01` start codes; a keyframe starts with its parameter
+  sets), with `keyframe` and `discontinuity` flags. Frames start at a keyframe.
+  `pts_us` is in microseconds on a timeline that starts at 0 with the first
+  frame and keeps counting across reconnects, so frames from before and after
+  one can be recorded together. A new connection's first frame has
+  `discontinuity` set.
+
+Rules for stream sessions:
+
+- **Threads.** The library owns a thread, and the async runtime on it, for each
+  session; the app provides neither. Callbacks run on that thread, one at a
+  time and in order, so keep them short and hand frames to a queue or decoder.
+  `user_data` and the callbacks must be usable from that thread.
+- **Stopping.** `viewer_stream_stop` is synchronous: it waits for a running
+  callback, closes the connection and delivers the last `stopped` status
+  before it returns. After it returns no callback of that session runs again,
+  and `viewer_stream_free` (which also stops, if needed) is safe. Never call
+  either from a callback of the same session: stop refuses with
+  `VIEWER_STATUS_INVALID_ARGUMENT`, and free detaches the session without a
+  `stopped` event.
+- **Memory.** Every pointer in a callback, and the bytes behind it, is valid
+  only until the callback returns; copy what you keep. The strings you pass
+  to `viewer_stream_start` are copied.
+
 ## Changing the C API
 
 Edit the `extern "C"` items in `src/lib.rs` and the modules it declares
-(`src/library.rs`), then regenerate the header:
+(`src/library.rs`, `src/frames.rs`), then regenerate the header:
 
 ```sh
 crates/ffi/scripts/header.sh update
@@ -159,4 +218,8 @@ which uses cbindgen as a library, so there is nothing extra to install. Bump
   missing compiler fails the test. `CC` must name a single executable.
 - `tests/library.rs` drives the camera library through the exported functions
   with an in-memory secret store implemented as a callback table.
+- `tests/frames.rs` plays a synthetic RTSP camera (`tests/camera`, which
+  replays the capture fixtures of the `stream` crate) through the stream
+  functions: status and parameter events, frame order and timeline,
+  reconnecting, credentials, and that no callback runs after stop returns.
 - `tests/header.rs` is the header drift check.

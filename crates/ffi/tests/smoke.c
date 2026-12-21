@@ -121,6 +121,15 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* The stream types and callbacks compile in C, and a bad URL is refused. */
+  ViewerStreamConfig config = {.url = "http://camera.invalid/stream"};
+  ViewerStreamCallbacks callbacks = {0};
+  ViewerStream *stream = (ViewerStream *)&callbacks;
+  CHECK(viewer_stream_start(&config, &callbacks, &stream) == VIEWER_STATUS_INVALID_ARGUMENT);
+  CHECK(stream == NULL);
+  CHECK(viewer_stream_stop(NULL) == VIEWER_STATUS_NULL_POINTER);
+  viewer_stream_free(NULL);
+
   printf("viewer-ffi %s, ABI %u\n", viewer_version(), viewer_abi_version());
   return 0;
 }
