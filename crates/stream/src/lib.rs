@@ -1,4 +1,5 @@
-//! An RTSP client that yields RTP packets, without decoding or depacketizing.
+//! An RTSP client that yields RTP packets and encoded H.264 and H.265 pictures,
+//! without decoding anything.
 //!
 //! [`Session::connect`] describes a camera's stream, sets up its video and
 //! audio tracks over the RTSP connection itself (interleaved TCP, so no extra
@@ -6,21 +7,27 @@
 //! each camera's RTP packet in arrival order, tagged with the [`Track`] it
 //! belongs to. The session keeps itself alive while it waits.
 //!
-//! [`Depacketizer`] turns the packets of an H.264 track into [`AccessUnit`]s:
-//! timestamped encoded pictures in Annex-B form, starting at the first
-//! keyframe, still without decoding anything.
+//! [`Depacketizer`] turns the packets of an H.264 or H.265 track into
+//! [`AccessUnit`]s: timestamped encoded pictures in Annex-B form, starting at
+//! the first keyframe, still without decoding anything. [`VideoStream`] puts
+//! the two together: it connects, picks the video track and yields those
+//! pictures.
 //!
 //! The crate knows nothing about GTK, GStreamer or HTTP, and holds credentials
 //! only in memory. Reconnecting after a failure is the caller's decision.
 
 mod auth;
+mod depacketize;
 mod h264;
+mod h265;
 mod session;
 mod track;
+mod video;
 
-pub use h264::{AccessUnit, Depacketizer, Parameters};
+pub use depacketize::{AccessUnit, Codec, Depacketizer, Parameters};
 pub use session::{Options, Packet, Session};
 pub use track::{MediaKind, Track};
+pub use video::VideoStream;
 
 use std::fmt;
 
