@@ -1,6 +1,7 @@
 mod add_camera;
 mod capture;
 mod feed;
+mod full_screen;
 mod grid_layout;
 mod grid_playback;
 mod keyring_secrets;
@@ -151,6 +152,7 @@ fn build_ui(app: &Application) {
     let (web, web_startup) = web_controller::Controller::start();
     let library = Rc::new(Library {
         window: window.downgrade(),
+        layout: layout.clone(),
         stack,
         grid,
         grid_wrapper,
@@ -167,6 +169,8 @@ fn build_ui(app: &Application) {
         sources: RefCell::new(Vec::new()),
         feeds: RefCell::new(HashMap::new()),
         tiles: RefCell::new(HashMap::new()),
+        full_screen: RefCell::new(None),
+        unfullscreen_pending: Cell::new(false),
         shutting_down: Cell::new(false),
         next_id: Cell::new(Some(1)),
         load_status,
@@ -231,6 +235,7 @@ fn build_ui(app: &Application) {
     let weak = Rc::downgrade(&library);
     window.connect_focus_widget_notify(move |window| {
         if let Some(library) = weak.upgrade()
+            && !library.in_full_screen()
             && !library.grid_has_key_focus(window)
         {
             library.deactivate_ptz();
@@ -250,6 +255,12 @@ fn build_ui(app: &Application) {
             }
         });
     }
+    let weak = Rc::downgrade(&library);
+    window.connect_fullscreened_notify(move |_| {
+        if let Some(library) = weak.upgrade() {
+            library.window_full_screen_changed();
+        }
+    });
     let weak = Rc::downgrade(&library);
     window.connect_realize(move |window| {
         let Some(toplevel) = window.surface().and_downcast::<gtk::gdk::Toplevel>() else {
