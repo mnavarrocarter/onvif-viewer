@@ -127,6 +127,26 @@ final class CameraLibrary: @unchecked Sendable {
         return id
     }
 
+    /// Saves `token` as the camera's selected profile, keeping everything else (the
+    /// password goes back as the list returned it).
+    func selectProfile(id: UInt64, token: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var list: OpaquePointer?
+        try ViewerError.check(viewer_library_list(handle, &list))
+        defer { viewer_camera_list_free(list) }
+        for index in 0..<viewer_camera_list_len(list) {
+            guard let camera = viewer_camera_list_get(list, index), camera.pointee.id == id else { continue }
+            var record = camera.pointee
+            try token.withCString { token in
+                record.selected_profile = token
+                try ViewerError.check(viewer_library_update(handle, &record))
+            }
+            return
+        }
+        throw ViewerError(status: -1, message: "The camera is no longer in the library.")
+    }
+
     /// The saved password of a camera, for starting its stream. The `Camera`
     /// value does not carry it; the last `list()` kept it, so this does not touch
     /// the Keychain. A camera the app has not listed yet is looked up in a fresh list.

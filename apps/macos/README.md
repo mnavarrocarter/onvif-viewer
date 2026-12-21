@@ -81,6 +81,26 @@ connects when it opens; while a view of a camera is open its tile is stopped.
 Open a camera by clicking its tile (or press Return/Space on it),
 its Expand button, or its sidebar row.
 
+## Full screen and feed windows
+
+The expanded view has Full Screen (toolbar button, `F11`, `⌃⌘F`, the green button or the
+View menu are all the main window's OS full screen) and Open in New Window. In full screen
+the header and sidebar are hidden and the toolbar hides after 3 seconds without pointer
+movement or key input. `Esc` leaves full screen first and the expanded view next.
+
+A feed window (`FeedWindows.swift`, `FeedWindowModel.swift`) is a separate AppKit window
+per camera view, opened from Open in New Window or from `Open in Window` in a tile's
+`Camera View Profile` menu. It connects at once, sizes its video area to the profile's
+aspect ratio (`FeedWindowSize`), titles itself `name` and `Model • Profile`, and has its
+own PTZ toggle, zoom, snapshot, recording and profile menu. Choosing a profile saves it
+(`viewer_library_update`), and the library's change reaches every view of the camera. It is
+not an AppKit child window, so it neither moves with the main window nor stays above it;
+closing the main window closes it. `GridModel` keeps `OpenViews`: a camera's tile stays
+stopped while any view of it is open and resumes when the last closes.
+
+There is no Mute or Volume yet: the core exposes no audio. The packet-drop indicator is
+omitted too (there is no jitter buffer; the spec allows that).
+
 ## Playing a camera
 
 Opening a camera asks it for its RTSP address over ONVIF

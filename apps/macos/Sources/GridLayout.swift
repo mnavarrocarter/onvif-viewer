@@ -91,8 +91,7 @@ extension Camera {
     /// `Model • Profile` for the header: the selected profile's name, either part
     /// left out when empty.
     var subtitle: String {
-        let profile = profiles.first { $0.token == selectedProfile }?.name ?? ""
-        return [model, profile].filter { !$0.isEmpty }.joined(separator: " • ")
+        [model, playingProfile?.name ?? ""].filter { !$0.isEmpty }.joined(separator: " • ")
     }
 }
 

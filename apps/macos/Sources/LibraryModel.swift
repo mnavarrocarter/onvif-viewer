@@ -81,6 +81,17 @@ final class LibraryModel: ObservableObject {
         return try PtzSession(camera: camera, password: password, profile: profile, onEvent: onEvent)
     }
 
+    /// Saves a profile as the camera's selected one and reads the library again, which
+    /// reaches every view of the camera through `cameras`. Throws the core's message when
+    /// the save fails; the main window shows it as a toast.
+    func selectProfile(cameraID: UInt64, token: String) async throws {
+        guard let library else { throw ViewerError(status: -1, message: "The camera library is not open.") }
+        cameras = try await Task.detached {
+            try library.selectProfile(id: cameraID, token: token)
+            return try library.list()
+        }.value
+    }
+
     /// Saves a camera and shows the library again. Throws the core's message
     /// when the save fails; the sheet shows it. Once the camera is saved the
     /// call succeeds even if reading the library back fails, so the user
